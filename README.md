@@ -1,7 +1,10 @@
 # Gmail-to-Amazon Archive
 
-Archive Gmail messages to a private Amazon S3 bucket, verify the archive, and then
-(optionally) move the archived messages to Gmail Trash to free up storage.
+Keep your Gmail account lean, with a private Amazon S3 bucket as the archive:
+
+- **Recent mail** (the last 3 years by default) is archived to S3 in full and verified.
+- **Older mail** has its attachments saved to S3 by year and month, and is then
+  deleted from Gmail. The old emails themselves are not kept.
 
 Python · Gmail API · Boto3 · SQLite · AWS S3
 
@@ -29,6 +32,7 @@ The migration runs in separate, resumable stages:
 | `archive` | read-only | Downloads each message in raw RFC 822 form (headers, body and attachments) and uploads it to S3 as a `.eml` file. Records its SHA-256 checksum. |
 | `verify` | none | Downloads every archived object from S3 and compares its SHA-256 and size with the local manifest. |
 | `attachments` | none | Reads each verified `.eml` from S3 and saves its attachments as separate files under `attachments/YYYY/MM/<gmail-message-id>/`. |
+| `prune` | full (modify with Trash) | For emails older than `--older-than` days (default 1095 = 3 years): saves their attachments under `attachments/YYYY/MM/<gmail-message-id>/`, then deletes the emails from Gmail. Emails whose attachments fail to save are kept. **This is the main cleanup.** |
 | `cleanup` | modify (full for `--permanent`) | Moves **verified** messages to Gmail Trash, or with `--permanent` deletes them to free space immediately. `--older-than DAYS` keeps recent mail in Gmail. Only removes messages whose attachments were extracted. |
 | `status` | none | Prints counts of listed, archived, verified and trashed messages. |
 | `import` | none | Imports a Google Takeout export (`.mbox`, or the `.zip`/`.tgz` archives) into S3 without using the Gmail API quota. See [Bulk import with Google Takeout](#bulk-import-with-google-takeout). |
@@ -77,8 +81,8 @@ How duplicates are handled after archiving:
 | --- | --- |
 | `archive.py` | Archive, import, verify, attachments, gated cleanup, status and login modes |
 | `requirements.txt` | Python dependencies |
-| `.github/workflows/ingest.yml` | GitHub Actions workflow, weekly or on demand: archive + verify + extract attachments + cleanup preview |
-| `.github/workflows/cleanup.yml` | Manually triggered GitHub Actions workflow: remove old, verified mail from Gmail (Trash or permanent) |
+| `.github/workflows/ingest.yml` | GitHub Actions workflow, weekly or on demand: archive recent mail + verify + cleanup preview |
+| `.github/workflows/cleanup.yml` | Manually triggered GitHub Actions workflow: save attachments of old mail, then delete it from Gmail (`prune`) |
 | `aws/` | IAM trust and permissions policies for the GitHub Actions role, and the S3 lifecycle rule |
 | `PRIVACY.md` | Privacy policy, linked from the Google OAuth consent screen |
 | `.gitignore` | Keeps credentials, OAuth tokens and local state out of git |
@@ -256,10 +260,11 @@ open <id>.eml    # opens in Apple Mail
 
 Pick some messages that have attachments. Check that the attachments open.
 
-### Step 4: Extract attachments
+### Step 4 (optional): Extract attachments of archived mail
 
-Save every attachment as its own file in S3, so you can browse and download
-attachments without opening the emails:
+`prune` saves attachments of old mail automatically. To also save the attachments
+of recent, archived mail as separate files, so you can browse them without opening
+the emails:
 
 ```bash
 python archive.py --mode attachments --bucket YOUR_BUCKET --region us-east-1
@@ -293,7 +298,53 @@ How extraction works:
 The emails in `gmail/` keep their attachments too, so attachment bytes are stored
 twice. The `status` cost estimate includes them.
 
-### Step 5: Cleanup (frees space in Gmail)
+### Step 5: Clean up old mail (prune)
+
+`prune` frees space by removing old mail from Gmail, keeping only its attachments.
+For every email in Gmail older than `--older-than` days (default 1095, 3 years):
+
+1. If it has attachments, they're saved to
+   `s3://YOUR_BUCKET/attachments/YYYY/MM/<gmail-message-id>/`. The S3 archive copy
+   is used when there's a good one; otherwise the email is downloaded from Gmail.
+2. Then the email is deleted from Gmail. It is **not** archived.
+
+Archive only recent mail in full, so the two stages don't overlap:
+
+```bash
+python archive.py --mode archive --bucket YOUR_BUCKET --newer-than 1095 --sync-state
+```
+
+Preview, then run (the dry run only needs read access):
+
+```bash
+python archive.py --mode prune --dry-run --bucket YOUR_BUCKET --sync-state
+python archive.py --mode login --permanent      # one time: authorizes full access
+python archive.py --mode prune --permanent --confirm --bucket YOUR_BUCKET --sync-state
+```
+
+How prune behaves:
+
+- **Gmail is the source of truth.** Each run lists Gmail again (`older_than:` and
+  `older_than: has:attachment` searches), so it covers all old mail, archived or not.
+- **Attachments first.** An email is only deleted after its attachments are saved.
+  If saving fails, the email is kept and retried on the next run.
+- **Fast deletion.** `--permanent` deletes 1,000 emails per request. Without it,
+  emails go to Trash one by one, and Gmail empties Trash after 30 days.
+- **Only old emails with attachments are downloaded**, at about 5,000 an hour (the
+  Gmail quota). Use `--max-runtime` and run again to continue; each run deletes
+  what's ready.
+- **What counts as an attachment** is decided by Gmail's `has:attachment` search.
+  Inline images such as signature logos usually don't count, so those emails are
+  deleted without saving them.
+- Confirm by typing `DELETE <count>` (or `TRASH <count>`), or pass `--yes`.
+
+Deleted emails can't be recovered from Gmail, and only their attachments are kept.
+Start with `--limit 100` and check the files under `attachments/`.
+
+### Alternative: clean up archived mail (cleanup)
+
+`cleanup` removes only mail that is archived in full and verified in S3, so nothing
+is lost. Use it instead of `prune` if you want to keep complete copies of old mail.
 
 Only run this after verification and attachment extraction. Use `--older-than` to keep recent mail
 in Gmail and remove only older mail that is safely in S3. First preview what
@@ -436,7 +487,7 @@ Check your AWS bill for actual charges.
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--mode` | (required) | `archive`, `import`, `verify`, `attachments`, `cleanup`, `status` or `login` |
+| `--mode` | (required) | `archive`, `import`, `verify`, `attachments`, `prune`, `cleanup`, `status` or `login` |
 | `--bucket` | (none) | S3 bucket. Required for `archive`, `verify`, `attachments` and `import` (except an `import` dry run without `--sync-state`). |
 | `--region` | AWS config | AWS region, e.g. `us-east-1` |
 | `--profile` | AWS default | AWS CLI profile name |
@@ -455,14 +506,15 @@ Check your AWS bill for actual charges.
 | `--relist` | off | `archive`: list every message again instead of only new mail |
 | `--no-dedupe-message-id` | off | `archive`: only treat byte-identical messages as duplicates, not messages sharing a `Message-ID` |
 | `--reverify` | off | `verify`: re-check objects that already passed |
-| `--dry-run` | off | `cleanup` and `import`: report what would happen, change nothing |
-| `--confirm` | off | `cleanup`: required to modify Gmail |
+| `--dry-run` | off | `prune`, `cleanup` and `import`: report what would happen, change nothing |
+| `--confirm` | off | `prune` and `cleanup`: required to modify Gmail |
 | `--attachments-prefix` | `attachments` | `attachments`: S3 key prefix for extracted attachments |
 | `--allow-unextracted` | off | `cleanup`: also remove messages whose attachments were not extracted |
-| `--older-than` | 0 (all) | `cleanup`: only remove mail older than N days, keeping recent mail in Gmail |
-| `--permanent` | off | `cleanup`: permanently delete instead of moving to Trash, freeing space now. Includes mail already in Trash. Needs `token_full.json`. `login`: also authorize full access. |
+| `--older-than` | 0 (all); 1095 for `prune` | `cleanup`: only remove mail older than N days. `prune`: the age cutoff. |
+| `--newer-than` | 0 (all) | `archive`: only archive mail received in the last N days (e.g. 1095) |
+| `--permanent` | off | `prune` and `cleanup`: permanently delete instead of moving to Trash, freeing space now. Includes mail already in Trash. Needs `token_full.json`. `login`: also authorize full access. |
 | `--yes` | off | `cleanup`: skip the typed confirmation, for automation. Requires `--confirm`. |
-| `--max-runtime` | 0 (no limit) | Stop `archive`, `verify`, `attachments` or `cleanup` cleanly after N minutes. Run again to continue. |
+| `--max-runtime` | 0 (no limit) | Stop `archive`, `verify`, `attachments`, `prune` or `cleanup` cleanly after N minutes. Run again to continue. |
 | `--allow-partial` | off | `cleanup`: proceed even if some messages are unverified |
 | `-v`, `--verbose` | off | Debug logging |
 
@@ -539,8 +591,8 @@ Two workflows run the tool from GitHub. Both can be triggered manually from the
 
 | Workflow | Gmail access | What it does |
 | --- | --- | --- |
-| **Ingest Gmail to S3** (`ingest.yml`) | read-only | Runs `archive`, then `verify`, then `attachments`, then a cleanup **dry run** whose result appears in the job summary. Each run picks up mail that arrived since the last run. Runs every Monday at 06:00 UTC with the defaults, and on demand. Inputs: `query`, `limit`, `workers`, `storage_class`, `max_runtime`, `run_verify`, `run_attachments`, `cleanup_older_than_days`. |
-| **Clean up Gmail mailbox** (`cleanup.yml`) | modify, or full for `permanent` | Runs `cleanup` for mail older than `older_than_days` (default 365). Defaults to a dry run. A real run needs `dry_run` unchecked and `confirm` set to exactly `TRASH`, or `DELETE` when `permanent` is checked. Never runs on a schedule. |
+| **Ingest Gmail to S3** (`ingest.yml`) | read-only | Runs `archive --newer-than` (only mail from the last `retention_days`, default 3 years), then `verify`, then a `prune` **dry run** whose result appears in the job summary. Runs every Monday at 06:00 UTC with the defaults, and on demand. Inputs: `query`, `limit`, `workers`, `storage_class`, `max_runtime`, `run_verify`, `retention_days`. |
+| **Clean up Gmail mailbox** (`cleanup.yml`) | full (modify for Trash) | Runs `prune`: saves attachments of emails older than `older_than_days` (default 1095), then deletes those emails. `permanent` is checked by default. Defaults to a dry run. A real run needs `dry_run` unchecked and `confirm` set to exactly `DELETE` (or `TRASH` with `permanent` unchecked). Never runs on a schedule. |
 
 How the workflows behave:
 
@@ -570,10 +622,10 @@ Add these under **Settings → Secrets and variables → Actions**:
 | `S3_BUCKET` | variable or secret | both | Bucket name, e.g. `gmailstore` |
 | `AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY` | secrets | both | IAM user access keys (option A below) |
 | `AWS_ROLE_ARN` | secret | both | IAM role for OIDC (option B below). If set, it is used instead of access keys. |
-| `GMAIL_TOKEN_READONLY` | secret | ingest | Contents of `token_readonly.json` |
-| `GMAIL_TOKEN_MODIFY` | secret | cleanup (real runs) | Contents of `token_modify.json`. Can be a repository secret or a `mailbox-cleanup` environment secret. |
-| `GMAIL_TOKEN_FULL` | secret | cleanup (real `permanent` runs only) | Contents of `token_full.json`. Store it only as a `mailbox-cleanup` environment secret. |
-| `CLEANUP_OLDER_THAN_DAYS` | variable (optional) | ingest | Age cutoff for the weekly cleanup preview. Default `365`. |
+| `GMAIL_TOKEN_READONLY` | secret | ingest, cleanup dry runs | Contents of `token_readonly.json` |
+| `GMAIL_TOKEN_MODIFY` | secret | cleanup (real Trash runs) | Contents of `token_modify.json`. Can be a repository secret or a `mailbox-cleanup` environment secret. |
+| `GMAIL_TOKEN_FULL` | secret | cleanup (real `permanent` runs, the default) | Contents of `token_full.json`. Store it only as a `mailbox-cleanup` environment secret. |
+| `RETENTION_DAYS` | variable (optional) | ingest | Mail newer than this is archived in full; the weekly preview counts older mail. Default `1095` (3 years). Use the same value for the cleanup workflow's `older_than_days`. |
 
 ### 1. Create the Gmail tokens
 
@@ -708,10 +760,9 @@ command line:
 
 ```bash
 gh workflow run ingest.yml -f limit=5000 -f workers=4
-gh workflow run cleanup.yml                                  # dry run, mail older than 365 days
-gh workflow run cleanup.yml -f older_than_days=180           # dry run, older than 180 days
-gh workflow run cleanup.yml -f dry_run=false -f confirm=TRASH -f limit=1000
-gh workflow run cleanup.yml -f dry_run=false -f permanent=true -f confirm=DELETE -f limit=1000
+gh workflow run cleanup.yml                                  # dry run, mail older than 3 years
+gh workflow run cleanup.yml -f dry_run=false -f confirm=DELETE -f limit=100
+gh workflow run cleanup.yml -f dry_run=false -f confirm=DELETE   # everything older than 3 years
 gh run watch
 ```
 
