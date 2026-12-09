@@ -1,7 +1,11 @@
 name: Clean up Gmail mailbox
 
-# Moves archived *and verified* messages to Gmail Trash. Never empties Trash.
-# Defaults to a dry run; a real run needs dry_run unchecked and confirm = TRASH.
+# Removes archived *and verified* messages from Gmail to free up space.
+# By default only mail older than older_than_days is removed, so recent mail stays.
+#   - Normal mode moves the messages to Trash (Gmail empties it after 30 days).
+#   - permanent deletes them right away, freeing storage now (needs GMAIL_TOKEN_FULL).
+# Defaults to a dry run; a real run needs dry_run unchecked and confirm = TRASH
+# (or DELETE when permanent is checked).
 
 on:
   workflow_dispatch:
@@ -11,9 +15,17 @@ on:
         type: boolean
         default: true
       confirm:
-        description: "Type TRASH to confirm a real run (ignored for dry runs)"
+        description: "Type TRASH (or DELETE if permanent) to confirm a real run; ignored for dry runs"
         required: false
         default: ""
+      older_than_days:
+        description: "Only remove mail older than this many days (0 = all verified mail)"
+        required: false
+        default: "365"
+      permanent:
+        description: "Permanently delete instead of moving to Trash (frees space now; cannot be undone in Gmail)"
+        type: boolean
+        default: false
       limit:
         description: "Max messages to trash this run (0 = all verified messages)"
         required: false
@@ -40,8 +52,9 @@ jobs:
   cleanup:
     runs-on: ubuntu-latest
     timeout-minutes: 350
-    # Store GMAIL_TOKEN_MODIFY as a secret of this environment, and optionally add
-    # required reviewers to it, so only approved cleanup runs can modify the mailbox.
+    # Store GMAIL_TOKEN_MODIFY (and GMAIL_TOKEN_FULL, for permanent runs) as secrets of
+    # this environment, and optionally add required reviewers to it, so only approved
+    # cleanup runs can modify the mailbox.
     environment: mailbox-cleanup
     env:
       # Each setting can be a repository variable or a secret.
@@ -53,9 +66,16 @@ jobs:
         env:
           DRY_RUN: ${{ inputs.dry_run }}
           CONFIRM: ${{ inputs.confirm }}
+          PERMANENT: ${{ inputs.permanent }}
+          OLDER_THAN: ${{ inputs.older_than_days }}
         run: |
-          if [ "$DRY_RUN" != "true" ] && [ "$CONFIRM" != "TRASH" ]; then
-            echo "::error::Real cleanup requires the confirm input to be exactly TRASH."
+          case "$OLDER_THAN" in ''|*[!0-9]*)
+            echo "::error::older_than_days must be a whole number of days (0 = no age filter)."
+            exit 1;;
+          esac
+          word=TRASH; [ "$PERMANENT" = "true" ] && word=DELETE
+          if [ "$DRY_RUN" != "true" ] && [ "$CONFIRM" != "$word" ]; then
+            echo "::error::Real cleanup requires the confirm input to be exactly $word."
             exit 1
           fi
 
@@ -64,7 +84,9 @@ jobs:
           S3_BUCKET: ${{ vars.S3_BUCKET || secrets.S3_BUCKET }}
           HAS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID != '' }}
           HAS_SECRET_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY != '' }}
-          HAS_GMAIL_TOKEN: ${{ secrets.GMAIL_TOKEN_MODIFY != '' }}
+          HAS_GMAIL_TOKEN: ${{ (inputs.permanent && secrets.GMAIL_TOKEN_FULL != '') || (!inputs.permanent && secrets.GMAIL_TOKEN_MODIFY != '') }}
+          TOKEN_NAME: ${{ inputs.permanent && 'GMAIL_TOKEN_FULL' || 'GMAIL_TOKEN_MODIFY' }}
+          TOKEN_LOGIN: ${{ inputs.permanent && 'token_full.json from python archive.py --mode login --permanent' || 'token_modify.json from python archive.py --mode login' }}
           NEED_GMAIL_TOKEN: ${{ !inputs.dry_run }}
         run: |
           missing=()
@@ -74,7 +96,7 @@ jobs:
             missing+=("AWS_ROLE_ARN secret, or both AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY secrets")
           fi
           if [ "$NEED_GMAIL_TOKEN" = "true" ] && [ "$HAS_GMAIL_TOKEN" != "true" ]; then
-            missing+=("GMAIL_TOKEN_MODIFY secret (contents of token_modify.json from 'python archive.py --mode login')")
+            missing+=("$TOKEN_NAME secret (contents of $TOKEN_LOGIN)")
           fi
           for m in "${missing[@]}"; do echo "::error::Missing $m"; done
           [ ${#missing[@]} -eq 0 ] || exit 1
@@ -119,30 +141,39 @@ jobs:
         if: inputs.dry_run
         env:
           LIMIT: ${{ inputs.limit }}
-        run: python archive.py --mode cleanup --dry-run --limit "$LIMIT"
+          OLDER_THAN: ${{ inputs.older_than_days }}
+          PERMANENT_FLAG: ${{ inputs.permanent && '--permanent' || '' }}
+        run: |
+          python archive.py --mode cleanup --dry-run ${PERMANENT_FLAG:+"$PERMANENT_FLAG"} \
+            --older-than "$OLDER_THAN" --limit "$LIMIT" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Write Gmail token
         if: ${{ !inputs.dry_run }}
         env:
-          GMAIL_TOKEN: ${{ secrets.GMAIL_TOKEN_MODIFY }}
+          # The full-access token is only written for permanent runs.
+          GMAIL_TOKEN: ${{ inputs.permanent && secrets.GMAIL_TOKEN_FULL || secrets.GMAIL_TOKEN_MODIFY }}
+          TOKEN_FILE: ${{ inputs.permanent && 'token_full.json' || 'token_modify.json' }}
         run: |
           if [ -z "$GMAIL_TOKEN" ]; then
-            echo "::error::Secret GMAIL_TOKEN_MODIFY is not set. Run 'python archive.py --mode login' locally."
+            echo "::error::Gmail token secret is not set. Run 'python archive.py --mode login' locally."
             exit 1
           fi
           umask 077
-          printf '%s' "$GMAIL_TOKEN" > token_modify.json
+          printf '%s' "$GMAIL_TOKEN" > "$TOKEN_FILE"
 
-      - name: Move verified messages to Trash
+      - name: Remove verified messages from Gmail
         id: cleanup
         if: ${{ !inputs.dry_run }}
         env:
           LIMIT: ${{ inputs.limit }}
           WORKERS: ${{ inputs.workers }}
           MAX_RUNTIME: ${{ inputs.max_runtime }}
+          OLDER_THAN: ${{ inputs.older_than_days }}
+          PERMANENT_FLAG: ${{ inputs.permanent && '--permanent' || '' }}
         run: |
-          python archive.py --mode cleanup --confirm --yes \
-            --limit "$LIMIT" --workers "$WORKERS" --max-runtime "$MAX_RUNTIME"
+          python archive.py --mode cleanup --confirm --yes ${PERMANENT_FLAG:+"$PERMANENT_FLAG"} \
+            --older-than "$OLDER_THAN" --limit "$LIMIT" \
+            --workers "$WORKERS" --max-runtime "$MAX_RUNTIME"
 
       - name: Upload state database
         # Records which messages were trashed, even if the run failed part-way.

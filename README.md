@@ -28,10 +28,10 @@ The migration runs in separate, resumable stages:
 | --- | --- | --- |
 | `archive` | read-only | Downloads each message in raw RFC 822 form (headers, body and attachments) and uploads it to S3 as a `.eml` file. Records its SHA-256 checksum. |
 | `verify` | none | Downloads every archived object from S3 and compares its SHA-256 and size with the local manifest. |
-| `cleanup` | modify | Moves **verified** messages to Gmail Trash. Never empties Trash. |
+| `cleanup` | modify (full for `--permanent`) | Moves **verified** messages to Gmail Trash, or with `--permanent` deletes them to free space immediately. `--older-than DAYS` keeps recent mail in Gmail. |
 | `status` | none | Prints counts of listed, archived, verified and trashed messages. |
 | `import` | none | Imports a Google Takeout export (`.mbox`, or the `.zip`/`.tgz` archives) into S3 without using the Gmail API quota. See [Bulk import with Google Takeout](#bulk-import-with-google-takeout). |
-| `login` | both | Authorizes both Gmail scopes in a browser and saves the token files, e.g. for GitHub Actions secrets. |
+| `login` | all | Authorizes the read-only and modify scopes (plus full access with `--permanent`) in a browser and saves the token files, e.g. for GitHub Actions secrets. |
 
 Objects are stored as:
 
@@ -75,8 +75,8 @@ How duplicates are handled after archiving:
 | --- | --- |
 | `archive.py` | Archive, import, verify, gated cleanup, status and login modes |
 | `requirements.txt` | Python dependencies |
-| `.github/workflows/ingest.yml` | Manually triggered GitHub Actions workflow: archive + verify |
-| `.github/workflows/cleanup.yml` | Manually triggered GitHub Actions workflow: move verified mail to Trash |
+| `.github/workflows/ingest.yml` | GitHub Actions workflow, weekly or on demand: archive + verify + cleanup preview |
+| `.github/workflows/cleanup.yml` | Manually triggered GitHub Actions workflow: remove old, verified mail from Gmail (Trash or permanent) |
 | `aws/` | IAM trust and permissions policies for the GitHub Actions role, and the S3 lifecycle rule |
 | `PRIVACY.md` | Privacy policy, linked from the Google OAuth consent screen |
 | `.gitignore` | Keeps credentials, OAuth tokens and local state out of git |
@@ -112,7 +112,10 @@ On the first run, a browser window opens so you can authorize access. Google sho
 - `archive` requests the read-only scope `gmail.readonly` and saves the token to `token_readonly.json`.
 - `cleanup` requests `gmail.modify` and saves the token to a separate `token_modify.json`.
   The read-only token can never be used to trash mail.
-- `python archive.py --mode login` authorizes both scopes up front.
+- `cleanup --permanent` requests full access (`https://mail.google.com/`), the only
+  scope that can permanently delete mail, and saves it to `token_full.json`.
+- `python archive.py --mode login` authorizes the read-only and modify scopes up
+  front; add `--permanent` to authorize full access too.
 
 While the app is in **Testing** mode, tokens expire after 7 days. Then you must
 delete `token_*.json` and sign in again. To avoid this, publish the app to
@@ -251,26 +254,45 @@ open <id>.eml    # opens in Apple Mail
 
 Pick some messages that have attachments. Check that the attachments open.
 
-### Step 4: Cleanup (moves mail to Gmail Trash)
+### Step 4: Cleanup (frees space in Gmail)
 
-Only run this after verification passes. First preview what would be trashed:
-
-```bash
-python archive.py --mode cleanup --dry-run
-```
-
-Then run it:
+Only run this after verification passes. Use `--older-than` to keep recent mail
+in Gmail and remove only older mail that is safely in S3. First preview what
+would be removed, and how much space it frees:
 
 ```bash
-python archive.py --mode cleanup --confirm
+python archive.py --mode cleanup --dry-run --older-than 365
 ```
+
+Then move it to Trash:
+
+```bash
+python archive.py --mode cleanup --confirm --older-than 365
+```
+
+Trashed mail still counts against your Gmail storage until Gmail empties Trash
+after 30 days. To free the space **now**, delete the messages permanently instead.
+This also deletes messages an earlier cleanup moved to Trash:
+
+```bash
+python archive.py --mode login --permanent      # one time: authorizes full access
+python archive.py --mode cleanup --dry-run --older-than 365 --permanent
+python archive.py --mode cleanup --confirm --older-than 365 --permanent
+```
+
+Permanent deletion can't be undone in Gmail: the S3 archive becomes the only
+copy. Do the spot-check in Step 3 first.
 
 Cleanup has these safeguards:
 
 - It refuses to run while any archived message is unverified. Use `--allow-partial` to override.
-- It requires `--confirm`, plus typing `TRASH <count>` at the prompt. For automation, `--yes` replaces the prompt.
-- It only trashes messages that are recorded as verified in the local database.
-- It never empties Trash. Gmail permanently deletes Trash items after 30 days.
+- It requires `--confirm`, plus typing `TRASH <count>` (or `DELETE <count>` with
+  `--permanent`) at the prompt. For automation, `--yes` replaces the prompt.
+- It only removes messages that are recorded as verified in the local database.
+- With `--older-than`, messages with an unknown date are never removed.
+- Without `--permanent` it never empties Trash. Gmail permanently deletes Trash items after 30 days.
+- The full-access token used by `--permanent` is kept in its own file
+  (`token_full.json`), so normal runs never hold delete rights.
 
 Before emptying Trash yourself, check two things:
 
@@ -394,6 +416,8 @@ Check your AWS bill for actual charges.
 | `--reverify` | off | `verify`: re-check objects that already passed |
 | `--dry-run` | off | `cleanup` and `import`: report what would happen, change nothing |
 | `--confirm` | off | `cleanup`: required to modify Gmail |
+| `--older-than` | 0 (all) | `cleanup`: only remove mail older than N days, keeping recent mail in Gmail |
+| `--permanent` | off | `cleanup`: permanently delete instead of moving to Trash, freeing space now. Includes mail already in Trash. Needs `token_full.json`. `login`: also authorize full access. |
 | `--yes` | off | `cleanup`: skip the typed confirmation, for automation. Requires `--confirm`. |
 | `--max-runtime` | 0 (no limit) | Stop `archive`, `verify` or `cleanup` cleanly after N minutes. Run again to continue. |
 | `--allow-partial` | off | `cleanup`: proceed even if some messages are unverified |
@@ -463,17 +487,17 @@ Storage class notes:
 | `Gmail token ... could not be refreshed` / `invalid_grant` | The token expired (7 days in Testing mode) or access was revoked. Run `python archive.py --mode login`. Update the GitHub secrets if you use the workflows. |
 | `Cannot access bucket` | Check the bucket name, the `--region`, and your AWS credentials (`aws sts get-caller-identity`). |
 | `Gmail quota reached; pausing all workers` warnings | Expected a few times per run while the script finds your quota. A steady rate of about 1.5 messages a second means you are at the default 6,000 units-per-minute quota. Request a higher quota to go faster (see Important notes). |
-| `No valid Gmail token ... no browser is available in CI` | The `GMAIL_TOKEN_READONLY` or `GMAIL_TOKEN_MODIFY` secret is missing or invalid. |
+| `No valid Gmail token ... no browser is available in CI` | The `GMAIL_TOKEN_READONLY`, `GMAIL_TOKEN_MODIFY` or `GMAIL_TOKEN_FULL` secret is missing or invalid. |
 
 ## GitHub Actions
 
-Two workflows run the tool from GitHub. Both are triggered manually from the
-**Actions** tab (**Run workflow**):
+Two workflows run the tool from GitHub. Both can be triggered manually from the
+**Actions** tab (**Run workflow**); ingest also runs weekly:
 
 | Workflow | Gmail access | What it does |
 | --- | --- | --- |
-| **Ingest Gmail to S3** (`ingest.yml`) | read-only | Runs `archive`, then `verify`. Each run picks up mail that arrived since the last run. Inputs: `query`, `limit`, `workers`, `storage_class`, `max_runtime`, `run_verify`. |
-| **Clean up Gmail mailbox** (`cleanup.yml`) | modify | Runs `cleanup`. Defaults to a dry run. A real run needs `dry_run` unchecked and `confirm` set to exactly `TRASH`. |
+| **Ingest Gmail to S3** (`ingest.yml`) | read-only | Runs `archive`, then `verify`, then a cleanup **dry run** whose result appears in the job summary. Each run picks up mail that arrived since the last run. Runs every Monday at 06:00 UTC with the defaults, and on demand. Inputs: `query`, `limit`, `workers`, `storage_class`, `max_runtime`, `run_verify`, `cleanup_older_than_days`. |
+| **Clean up Gmail mailbox** (`cleanup.yml`) | modify, or full for `permanent` | Runs `cleanup` for mail older than `older_than_days` (default 365). Defaults to a dry run. A real run needs `dry_run` unchecked and `confirm` set to exactly `TRASH`, or `DELETE` when `permanent` is checked. Never runs on a schedule. |
 
 How the workflows behave:
 
@@ -505,6 +529,8 @@ Add these under **Settings → Secrets and variables → Actions**:
 | `AWS_ROLE_ARN` | secret | both | IAM role for OIDC (option B below). If set, it is used instead of access keys. |
 | `GMAIL_TOKEN_READONLY` | secret | ingest | Contents of `token_readonly.json` |
 | `GMAIL_TOKEN_MODIFY` | secret | cleanup (real runs) | Contents of `token_modify.json`. Can be a repository secret or a `mailbox-cleanup` environment secret. |
+| `GMAIL_TOKEN_FULL` | secret | cleanup (real `permanent` runs only) | Contents of `token_full.json`. Store it only as a `mailbox-cleanup` environment secret. |
+| `CLEANUP_OLDER_THAN_DAYS` | variable (optional) | ingest | Age cutoff for the weekly cleanup preview. Default `365`. |
 
 ### 1. Create the Gmail tokens
 
@@ -523,6 +549,14 @@ Then create both token files on your Mac and store them as secrets:
 python archive.py --mode login     # browser opens twice: read-only, then modify
 gh secret set GMAIL_TOKEN_READONLY < token_readonly.json
 gh secret set GMAIL_TOKEN_MODIFY < token_modify.json
+```
+
+To use permanent deletion from GitHub, also create the full-access token and
+store it only in the protected environment (see step 3):
+
+```bash
+python archive.py --mode login --permanent   # browser opens a third time: full access
+gh secret set GMAIL_TOKEN_FULL --env mailbox-cleanup < token_full.json
 ```
 
 If you published the app *after* creating the tokens, delete `token_*.json` and
@@ -631,8 +665,10 @@ command line:
 
 ```bash
 gh workflow run ingest.yml -f limit=5000 -f workers=4
-gh workflow run cleanup.yml                                  # dry run
+gh workflow run cleanup.yml                                  # dry run, mail older than 365 days
+gh workflow run cleanup.yml -f older_than_days=180           # dry run, older than 180 days
 gh workflow run cleanup.yml -f dry_run=false -f confirm=TRASH -f limit=1000
+gh workflow run cleanup.yml -f dry_run=false -f permanent=true -f confirm=DELETE -f limit=1000
 gh run watch
 ```
 

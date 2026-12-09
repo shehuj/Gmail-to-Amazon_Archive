@@ -1,6 +1,6 @@
 # Privacy Policy
 
-Last updated: October 11, 2026
+Last updated: December 9, 2026
 
 Gmail-to-Amazon Archive ("the app") is a personal, self-hosted tool. It is not a
 service offered to the public. It is run only by its owner, on their own computer
@@ -15,8 +15,10 @@ the Gmail API to:
   form, including headers, body and attachments, and its labels.
 - **Move messages to Trash** (`gmail.modify` scope). This is used only when you run
   the cleanup step, and only for messages that were archived and verified first.
-  The app never permanently deletes mail and never sends, drafts or changes
-  messages.
+- **Permanently delete messages** (full `https://mail.google.com/` scope). This is
+  requested only if you choose the optional permanent cleanup, and is used only to
+  delete messages that were archived and verified first, to free Gmail storage.
+- The app never sends, drafts or changes messages.
 
 ## How the data is used and stored
 
