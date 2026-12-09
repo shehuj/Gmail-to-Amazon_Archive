@@ -7,7 +7,9 @@ Modes (run in this order):
   verify   Downloads every archived object from S3 and checks its SHA-256
            against the local manifest.
   cleanup  Moves *verified* messages to Gmail Trash. Requires --confirm and a
-           typed confirmation (or --yes). Never empties Trash.
+           typed confirmation (or --yes). --older-than keeps recent mail in Gmail;
+           --permanent deletes the messages instead of trashing them, to free
+           space immediately.
   import   Imports a Google Takeout export (.mbox, or the .zip/.tgz archives) into
            S3 without using the Gmail API quota. Use it for the bulk of a large
            mailbox; `archive` then picks up new mail.
@@ -52,10 +54,13 @@ from googleapiclient.errors import HttpError
 
 SCOPE_READONLY = "https://www.googleapis.com/auth/gmail.readonly"
 SCOPE_MODIFY = "https://www.googleapis.com/auth/gmail.modify"
+# Full access is the only scope that allows permanent deletion; used by cleanup --permanent.
+SCOPE_FULL = "https://mail.google.com/"
 
 # Separate token files so the read-only token can never be used to trash mail.
 TOKEN_READONLY = "token_readonly.json"
 TOKEN_MODIFY = "token_modify.json"
+TOKEN_FULL = "token_full.json"
 
 # Recorded when Gmail returns 404 (message deleted since it was listed); not retried.
 NOT_FOUND = "not found in Gmail"
@@ -79,6 +84,7 @@ CREATE TABLE IF NOT EXISTS messages (
     verified_at   TEXT,
     verify_error  TEXT,
     trashed_at    TEXT,
+    deleted_at    TEXT,
     error         TEXT,
     message_id_header TEXT,
     duplicate_of  TEXT,
@@ -102,7 +108,7 @@ def open_db(path):
     db.executescript(SCHEMA)
     # Add columns introduced after the first release to existing databases.
     columns = {r["name"] for r in db.execute("PRAGMA table_info(messages)")}
-    for column in ("message_id_header", "duplicate_of", "storage_class", "source"):
+    for column in ("message_id_header", "duplicate_of", "storage_class", "source", "deleted_at"):
         if column not in columns:
             db.execute(f"ALTER TABLE messages ADD COLUMN {column} TEXT")
     db.executescript(
@@ -573,7 +579,7 @@ def requeue_orphaned_duplicates(db):
     failed (or the run stopped first), put the duplicate back in the queue."""
     orphans = db.execute(
         "UPDATE messages SET archived_at=NULL, duplicate_of=NULL, s3_key=NULL, verified_at=NULL "
-        "WHERE trashed_at IS NULL AND duplicate_of IN "
+        "WHERE trashed_at IS NULL AND deleted_at IS NULL AND duplicate_of IN "
         "(SELECT id FROM messages WHERE archived_at IS NULL)"
     ).rowcount
     db.commit()
@@ -594,6 +600,7 @@ def cmd_archive(args):
     sql = (
         "SELECT id, verify_error FROM messages "
         "WHERE (archived_at IS NULL OR verify_error IS NOT NULL) AND trashed_at IS NULL "
+        "AND deleted_at IS NULL "
         f"AND (error IS NULL OR error != '{NOT_FOUND}') ORDER BY id"
     )
     if args.limit:
@@ -787,8 +794,9 @@ def cmd_import(args):
 
     # Snapshot of what the state database already knows (one row per Gmail ID).
     known = {r["id"]: (r["archived_at"] is not None, r["verify_error"] is not None,
-                       r["trashed_at"] is not None)
-             for r in db.execute("SELECT id, archived_at, verify_error, trashed_at FROM messages")}
+                       r["trashed_at"] is not None or r["deleted_at"] is not None)
+             for r in db.execute(
+                 "SELECT id, archived_at, verify_error, trashed_at, deleted_at FROM messages")}
     listed = len(known)
     stats = dict(messages=0, skipped_label=0, no_id=0, already=0, matched=0, new=0)
     files = takeout_files(args.takeout)
@@ -984,6 +992,33 @@ def cmd_verify(args):
 # cleanup
 # --------------------------------------------------------------------------- #
 
+def cleanup_candidates(db, args):
+    """Verified messages still in Gmail that cleanup may remove, oldest first.
+
+    Without --permanent: messages not yet trashed. With --permanent: also messages an
+    earlier cleanup moved to Trash, so they stop counting against Gmail storage now.
+    --older-than keeps recent mail; messages with an unknown date (0) are never selected
+    by an age filter.
+    """
+    where = [
+        "verified_at IS NOT NULL",
+        "deleted_at IS NULL",
+        "(error IS NULL OR error != ?)",  # already gone from Gmail
+    ]
+    params = [NOT_FOUND]
+    if not args.permanent:
+        where.append("trashed_at IS NULL")
+    if args.older_than:
+        cutoff_ms = int((time.time() - args.older_than * 86400) * 1000)
+        where.append("internal_date > 0 AND internal_date < ?")
+        params.append(cutoff_ms)
+    sql = (f"SELECT id, COALESCE(size, 0) AS size, trashed_at FROM messages "
+           f"WHERE {' AND '.join(where)} ORDER BY internal_date")
+    if args.limit:
+        sql += f" LIMIT {int(args.limit)}"
+    return db.execute(sql, params).fetchall()
+
+
 def cmd_cleanup(args):
     db = open_db(args.db)
 
@@ -993,54 +1028,71 @@ def cmd_cleanup(args):
     if unverified and not args.allow_partial:
         sys.exit(
             f"{unverified} archived messages are not verified. Run --mode verify and resolve "
-            "failures first (or pass --allow-partial to trash only the verified ones)."
+            "failures first (or pass --allow-partial to clean up only the verified ones)."
         )
 
-    sql = (
-        "SELECT id FROM messages WHERE verified_at IS NOT NULL AND trashed_at IS NULL "
-        "ORDER BY internal_date"
-    )
-    if args.limit:
-        sql += f" LIMIT {int(args.limit)}"
-    ids = [r["id"] for r in db.execute(sql)]
-    if not ids:
+    rows = cleanup_candidates(db, args)
+    if not rows:
         log.info("Nothing to clean up.")
         return
 
-    print(f"{len(ids)} verified messages will be moved to Gmail Trash.")
-    print("Trash is NOT emptied; Gmail deletes Trash items permanently after 30 days.")
+    ids = [r["id"] for r in rows]
+    freed = sum(r["size"] for r in rows)
+    in_trash = sum(1 for r in rows if r["trashed_at"])
+    scope = f" older than {args.older_than} days" if args.older_than else ""
+    if args.permanent:
+        word = "DELETE"
+        print(f"{len(ids)} verified messages{scope} will be PERMANENTLY deleted from Gmail "
+              f"({in_trash} of them already in Trash).")
+        print(f"This frees about {human_bytes(freed)} of Gmail storage now. It cannot be "
+              "undone in Gmail; the copies in S3 are kept.")
+    else:
+        word = "TRASH"
+        print(f"{len(ids)} verified messages{scope} will be moved to Gmail Trash "
+              f"(about {human_bytes(freed)}).")
+        print("Trash is NOT emptied; Gmail deletes Trash items permanently after 30 days, "
+              "and they count against storage until then. Use --permanent to free it now.")
     if args.dry_run:
         print("Dry run: no changes made.")
         return
     if not args.confirm:
         sys.exit("Refusing to modify Gmail without --confirm.")
     if not args.yes:
-        typed = input(f"Type TRASH {len(ids)} to proceed: ").strip()
-        if typed != f"TRASH {len(ids)}":
+        typed = input(f"Type {word} {len(ids)} to proceed: ").strip()
+        if typed != f"{word} {len(ids)}":
             sys.exit("Confirmation did not match; aborting.")
 
-    gmail = ThreadLocalGmail(gmail_credentials(args.credentials, SCOPE_MODIFY, TOKEN_MODIFY))
+    if args.permanent:
+        creds = gmail_credentials(args.credentials, SCOPE_FULL, TOKEN_FULL)
+    else:
+        creds = gmail_credentials(args.credentials, SCOPE_MODIFY, TOKEN_MODIFY)
+    gmail = ThreadLocalGmail(creds)
     configure_gmail_rate(db, args)
+    column = "deleted_at" if args.permanent else "trashed_at"
 
-    def trash(msg_id):
-        gmail_call(gmail.get().users().messages().trash(userId="me", id=msg_id))
+    def remove(msg_id):
+        messages = gmail.get().users().messages()
+        if args.permanent:
+            gmail_call(messages.delete(userId="me", id=msg_id))
+        else:
+            gmail_call(messages.trash(userId="me", id=msg_id))
 
     progress = Progress(len(ids), "Cleanup")
     done = gone = failed = 0
-    results = run_parallel(trash, ids, args.workers, deadline_for(args))
+    results = run_parallel(remove, ids, args.workers, deadline_for(args))
     try:
         for i, (msg_id, _, err) in enumerate(results, 1):
             if err is None:
-                db.execute("UPDATE messages SET trashed_at=? WHERE id=?", (now(), msg_id))
+                db.execute(f"UPDATE messages SET {column}=? WHERE id=?", (now(), msg_id))
                 done += 1
             elif isinstance(err, HttpError) and err.resp.status == 404:
-                # Already deleted from Gmail; nothing left to trash.
-                db.execute("UPDATE messages SET trashed_at=?, error=? WHERE id=?",
+                # Already deleted from Gmail; nothing left to remove.
+                db.execute(f"UPDATE messages SET {column}=?, error=? WHERE id=?",
                            (now(), NOT_FOUND, msg_id))
                 gone += 1
             else:
                 failed += 1
-                log.error("Trash failed %s: %s", msg_id, err)
+                log.error("Cleanup failed %s: %s", msg_id, err)
             if i % 200 == 0:
                 db.commit()
             progress.log(i, failed)
@@ -1049,9 +1101,11 @@ def cmd_cleanup(args):
         db.commit()
         save_gmail_rate(db)
 
-    log.info("Cleanup finished: %d trashed, %d already gone from Gmail, %d failed",
-             done, gone, failed)
+    log.info("Cleanup finished: %d %s, %d already gone from Gmail, %d failed",
+             done, "deleted" if args.permanent else "trashed", gone, failed)
     print_summary(db)
+    if failed:
+        sys.exit(1)
 
 
 # --------------------------------------------------------------------------- #
@@ -1138,6 +1192,7 @@ def print_summary(db):
         f"  verified:       {q('SELECT COUNT(*) FROM messages WHERE verified_at IS NOT NULL')}\n"
         f"  verify errors:  {q('SELECT COUNT(*) FROM messages WHERE verify_error IS NOT NULL')}\n"
         f"  trashed:        {q('SELECT COUNT(*) FROM messages WHERE trashed_at IS NOT NULL')}\n"
+        f"  deleted:        {q('SELECT COUNT(*) FROM messages WHERE deleted_at IS NOT NULL')}\n"
         f"  bytes in S3:    {in_s3} ({human_bytes(in_s3)})\n"
         "\nEstimated AWS cost (S3 list prices, us-east-1)\n"
         f"  storage:        {usd(monthly)} per month\n"
@@ -1147,7 +1202,10 @@ def print_summary(db):
 
 
 def cmd_login(args):
-    for scope, token_file in ((SCOPE_READONLY, TOKEN_READONLY), (SCOPE_MODIFY, TOKEN_MODIFY)):
+    scopes = [(SCOPE_READONLY, TOKEN_READONLY), (SCOPE_MODIFY, TOKEN_MODIFY)]
+    if args.permanent:
+        scopes.append((SCOPE_FULL, TOKEN_FULL))
+    for scope, token_file in scopes:
         print(f"Authorizing {scope.rsplit('/', 1)[-1]} -> {token_file}")
         gmail_credentials(args.credentials, scope, token_file)
     print("Done. For GitHub Actions, store each file's contents as a repository secret.")
@@ -1198,6 +1256,13 @@ def parse_args(argv=None):
                    help="archive: list every message again instead of only new mail")
     p.add_argument("--reverify", action="store_true", help="verify: re-check already verified objects")
     p.add_argument("--confirm", action="store_true", help="cleanup: required to modify Gmail")
+    p.add_argument("--older-than", type=int, default=0, metavar="DAYS",
+                   help="cleanup: only remove mail older than DAYS days, keeping recent mail "
+                        "in Gmail (default 0 = all verified mail)")
+    p.add_argument("--permanent", action="store_true",
+                   help="cleanup: permanently delete instead of moving to Trash, freeing "
+                        "space immediately (needs the full mail scope, token_full.json); "
+                        "login: also authorize that scope")
     p.add_argument("--yes", action="store_true",
                    help="cleanup: skip the typed confirmation (for automation; needs --confirm)")
     p.add_argument("--max-runtime", type=int, default=0,
@@ -1222,8 +1287,8 @@ def parse_args(argv=None):
         p.error("--rate must be more than 0 and at most 50")
     if not 1 <= args.workers <= 64:
         p.error("--workers must be between 1 and 64")
-    if args.limit < 0 or args.max_runtime < 0:
-        p.error("--limit and --max-runtime must be 0 or more")
+    if args.limit < 0 or args.max_runtime < 0 or args.older_than < 0:
+        p.error("--limit, --max-runtime and --older-than must be 0 or more")
     return args
 
 
