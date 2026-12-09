@@ -13,6 +13,10 @@ Modes (run in this order):
   attachments  Reads each verified .eml from S3 (no Gmail access) and saves its
            attachments as separate objects under attachments/YYYY/MM/<gmail-id>/.
            cleanup skips messages whose attachments are not extracted yet.
+  prune    For mail older than --older-than days (default 3 years): saves the
+           attachments of each email to attachments/YYYY/MM/<gmail-id>/, then
+           deletes the emails from Gmail. The emails themselves are not archived.
+           Use with `archive --newer-than` so only recent mail is archived in full.
   import   Imports a Google Takeout export (.mbox, or the .zip/.tgz archives) into
            S3 without using the Gmail API quota. Use it for the bulk of a large
            mailbox; `archive` then picks up new mail.
@@ -612,8 +616,8 @@ def cmd_archive(args):
     creds = gmail_credentials(args.credentials, SCOPE_READONLY, TOKEN_READONLY)
     configure_gmail_rate(db, args)
 
-    list_messages(build("gmail", "v1", credentials=creds, cache_discovery=False), db,
-                  args.query, args.relist)
+    service = build("gmail", "v1", credentials=creds, cache_discovery=False)
+    list_messages(service, db, args.query, args.relist)
 
     sql = (
         "SELECT id, verify_error FROM messages "
@@ -621,9 +625,15 @@ def cmd_archive(args):
         "AND deleted_at IS NULL "
         f"AND (error IS NULL OR error != '{NOT_FOUND}') ORDER BY id"
     )
-    if args.limit:
-        sql += f" LIMIT {int(args.limit)}"
     rows = db.execute(sql).fetchall()
+    if args.newer_than:
+        # Only archive mail received in the last N days; older mail is handled by prune.
+        recent = list_ids(service, db, " ".join(filter(None, [args.query, f"newer_than:{args.newer_than}d"])))
+        rows = [r for r in rows if r["id"] in recent]
+        log.info("--newer-than %d: %d of the queued messages are recent enough to archive",
+                 args.newer_than, len(rows))
+    if args.limit:
+        rows = rows[:args.limit]
     pending = [r["id"] for r in rows]
     # The S3 copy of these failed verification, so it must be replaced even though it exists.
     reupload = {r["id"] for r in rows if r["verify_error"]}
@@ -1063,15 +1073,25 @@ def attachment_key(prefix, msg_id, internal_date_ms, filename):
     return f"{prefix.rstrip('/')}/{dt:%Y/%m}/{msg_id}/{filename}"
 
 
-def extract_attachments(args, s3, r):
-    """Download one archived message from S3 and upload its attachments. Worker thread."""
+def read_archived(args, s3, r):
+    """Raw bytes of an archived message from S3, checked against its SHA-256."""
     raw = s3.get_object(Bucket=args.bucket, Key=r["s3_key"])["Body"].read()
     if hashlib.sha256(raw).hexdigest() != r["sha256"]:
         raise ValueError("archived object no longer matches its SHA-256; run verify")
+    return raw
+
+
+def extract_attachments(args, s3, r):
+    """Download one archived message from S3 and upload its attachments. Worker thread."""
+    return save_attachments(args, s3, r["id"], r["internal_date"] or 0, read_archived(args, s3, r))
+
+
+def save_attachments(args, s3, msg_id, internal_date, raw):
+    """Upload each attachment of a raw message to S3; return a list of records."""
     saved = []
     for filename, content_type, payload in iter_attachments(raw):
         digest = hashlib.sha256(payload).hexdigest()
-        key = attachment_key(args.attachments_prefix, r["id"], r["internal_date"] or 0, filename)
+        key = attachment_key(args.attachments_prefix, msg_id, internal_date, filename)
         storage_class = args.storage_class or "STANDARD"
         if s3_has_object(s3, args.bucket, key, digest):
             storage_class = None  # uploaded by an earlier run; class unknown here
@@ -1083,8 +1103,8 @@ def extract_attachments(args, s3, r):
                 ContentType=content_type,
                 ChecksumSHA256=base64.b64encode(bytes.fromhex(digest)).decode(),
                 Metadata={
-                    "gmail-id": r["id"],
-                    "source-key": r["s3_key"],
+                    "gmail-id": msg_id,
+                    "gmail-internal-date": str(internal_date),
                     "filename": metadata_ascii(filename)[:1000],
                     "sha256": digest,
                 },
@@ -1099,6 +1119,19 @@ def extract_attachments(args, s3, r):
         saved.append(dict(key=key, filename=filename, content_type=content_type,
                           size=len(payload), sha256=digest, storage_class=storage_class))
     return saved
+
+
+def record_attachments(db, msg_id, saved):
+    """Record a save_attachments() result in the state database (main thread only)."""
+    db.execute("DELETE FROM attachments WHERE message_id=?", (msg_id,))
+    db.executemany(
+        "INSERT INTO attachments (message_id, s3_key, filename, content_type, "
+        "size, sha256, storage_class) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [(msg_id, a["key"], a["filename"], a["content_type"], a["size"],
+          a["sha256"], a["storage_class"]) for a in saved],
+    )
+    db.execute("UPDATE messages SET attachments_at=?, attachments_error=NULL WHERE id=?",
+               (now(), msg_id))
 
 
 def cmd_attachments(args):
@@ -1125,15 +1158,7 @@ def cmd_attachments(args):
     try:
         for i, (r, saved, err) in enumerate(results, 1):
             if err is None:
-                db.execute("DELETE FROM attachments WHERE message_id=?", (r["id"],))
-                db.executemany(
-                    "INSERT INTO attachments (message_id, s3_key, filename, content_type, "
-                    "size, sha256, storage_class) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                    [(r["id"], a["key"], a["filename"], a["content_type"], a["size"],
-                      a["sha256"], a["storage_class"]) for a in saved],
-                )
-                db.execute("UPDATE messages SET attachments_at=?, attachments_error=NULL "
-                           "WHERE id=?", (now(), r["id"]))
+                record_attachments(db, r["id"], saved)
                 found += len(saved)
                 nbytes += sum(a["size"] for a in saved)
             else:
@@ -1158,6 +1183,182 @@ def cmd_attachments(args):
 
     log.info("Attachments finished: %d saved (%s) from %d messages, %d failed",
              found, human_bytes(nbytes), len(rows) - failed, failed)
+    print_summary(db)
+    if failed:
+        sys.exit(1)
+
+
+# --------------------------------------------------------------------------- #
+# prune (old mail: save attachments, then delete from Gmail)
+# --------------------------------------------------------------------------- #
+
+def list_ids(gmail, db, query):
+    """All Gmail message IDs matching `query` (Spam and Trash excluded), also recorded
+    in the messages table. A full listing every run, so it always reflects Gmail now."""
+    ids, page_token, last_log = set(), None, time.monotonic()
+    while True:
+        resp = gmail_call(gmail.users().messages().list(
+            userId="me", q=query, pageToken=page_token, maxResults=500))
+        msgs = resp.get("messages", [])
+        db.executemany("INSERT OR IGNORE INTO messages (id, thread_id) VALUES (?, ?)",
+                       [(m["id"], m.get("threadId")) for m in msgs])
+        ids.update(m["id"] for m in msgs)
+        page_token = resp.get("nextPageToken")
+        if time.monotonic() - last_log >= 10:
+            log.info("Listing '%s': %d message IDs so far", query, len(ids))
+            last_log = time.monotonic()
+        if not page_token:
+            break
+    db.commit()
+    return ids
+
+
+def prune_extract(args, s3, gmail, r):
+    """Save one old message's attachments. Uses the S3 archive copy when there is a
+    good one (no Gmail quota), otherwise downloads the message from Gmail. Worker thread."""
+    if r["verified_at"] and r["s3_key"] and r["duplicate_of"] is None:
+        try:
+            raw = read_archived(args, s3, r)
+            return r["internal_date"], save_attachments(args, s3, r["id"], r["internal_date"], raw)
+        except (ClientError, ValueError) as e:
+            log.debug("S3 copy of %s unusable (%s); downloading from Gmail", r["id"], e)
+    msg = gmail_call(gmail.get().users().messages().get(
+        userId="me", id=r["id"], format="raw", fields="id,internalDate,raw"))
+    internal_date = int(msg.get("internalDate", 0))
+    raw = base64.urlsafe_b64decode(msg["raw"])
+    return internal_date, save_attachments(args, s3, r["id"], internal_date, raw)
+
+
+def cmd_prune(args):
+    db = open_db(args.db)
+    days = args.older_than
+    if args.dry_run:
+        # Listing needs only read access, so a dry run never asks for delete rights.
+        creds = gmail_credentials(args.credentials, SCOPE_READONLY, TOKEN_READONLY)
+    elif args.permanent:
+        creds = gmail_credentials(args.credentials, SCOPE_FULL, TOKEN_FULL)
+    else:
+        creds = gmail_credentials(args.credentials, SCOPE_MODIFY, TOKEN_MODIFY)
+    configure_gmail_rate(db, args)
+    gmail = ThreadLocalGmail(creds)
+
+    old = list_ids(gmail.get(), db, f"older_than:{days}d")
+    with_files = list_ids(gmail.get(), db, f"older_than:{days}d has:attachment") & old
+    done = {r["id"] for r in db.execute(
+        "SELECT id FROM messages WHERE attachments_at IS NOT NULL")}
+    to_extract = sorted(with_files - done)
+    print(f"{len(old)} emails in Gmail older than {days} days; {len(with_files)} have "
+          f"attachments ({len(with_files & done)} already saved, {len(to_extract)} to save).")
+
+    if args.dry_run:
+        print(f"Would save attachments of {len(to_extract)} emails to "
+              f"s3://{args.bucket}/{args.attachments_prefix.rstrip('/')}/YYYY/MM/, then "
+              f"{'permanently delete' if args.permanent else 'move to Trash'} up to "
+              f"{len(old)} emails.")
+        print("Dry run: no changes made.")
+        save_gmail_rate(db)
+        return
+    if not args.confirm:
+        sys.exit("Refusing to modify Gmail without --confirm.")
+    word = "DELETE" if args.permanent else "TRASH"
+    if not args.yes:
+        typed = input(f"Type {word} {len(old)} to proceed: ").strip()
+        if typed != f"{word} {len(old)}":
+            sys.exit("Confirmation did not match; aborting.")
+
+    s3 = s3_client(args)
+    check_bucket(s3, args.bucket)
+    deadline = deadline_for(args)
+
+    # 1. Save attachments.
+    if args.limit:
+        to_extract = to_extract[:args.limit]
+    rows = []
+    for chunk in range(0, len(to_extract), 500):
+        ids = to_extract[chunk:chunk + 500]
+        rows += db.execute(
+            "SELECT id, s3_key, sha256, internal_date, verified_at, duplicate_of FROM messages "
+            f"WHERE id IN ({','.join('?' * len(ids))})", ids).fetchall()
+    log.info("Saving attachments of %d emails", len(rows))
+    progress = Progress(len(rows), "Attachments")
+    saved_files = failed = 0
+    gone = set()
+    results = run_parallel(lambda r: prune_extract(args, s3, gmail, r), rows, args.workers,
+                           deadline)
+    try:
+        for i, (r, result, err) in enumerate(results, 1):
+            if err is None:
+                internal_date, saved = result
+                record_attachments(db, r["id"], saved)
+                db.execute("UPDATE messages SET internal_date=COALESCE(internal_date, ?) "
+                           "WHERE id=?", (internal_date, r["id"]))
+                saved_files += len(saved)
+            elif isinstance(err, HttpError) and err.resp.status == 404:
+                gone.add(r["id"])  # deleted from Gmail since the listing
+                db.execute("UPDATE messages SET deleted_at=COALESCE(deleted_at, ?), error=? "
+                           "WHERE id=?", (now(), NOT_FOUND, r["id"]))
+            else:
+                failed += 1
+                msg = f"{type(err).__name__}: {err}"[:500]
+                db.execute("UPDATE messages SET attachments_error=? WHERE id=?", (msg, r["id"]))
+                log.error("Attachments failed %s: %s", r["id"], msg)
+            if i % 200 == 0:
+                db.commit()
+            progress.log(i, failed)
+    finally:
+        results.close()
+        db.commit()
+    log.info("Saved %d attachment files; %d emails failed and will be kept", saved_files, failed)
+
+    # 2. Delete old emails whose attachments are saved (or that have none).
+    done = {r["id"] for r in db.execute(
+        "SELECT id FROM messages WHERE attachments_at IS NOT NULL")}
+    to_delete = sorted((old - with_files) | (with_files & done))
+    to_delete = [m for m in to_delete if m not in gone]
+    if args.limit:
+        to_delete = to_delete[:args.limit]
+    log.info("%s %d emails (%d kept until their attachments are saved)",
+             "Deleting" if args.permanent else "Trashing", len(to_delete),
+             len(with_files - done - gone))
+    removed = 0
+    try:
+        if args.permanent:
+            # batchDelete removes up to 1,000 messages per request.
+            for chunk in range(0, len(to_delete), 1000):
+                if deadline and time.monotonic() >= deadline:
+                    log.warning("--max-runtime reached; run again to delete the rest.")
+                    break
+                ids = to_delete[chunk:chunk + 1000]
+                gmail_call(gmail.get().users().messages().batchDelete(
+                    userId="me", body={"ids": ids}))
+                stamp = now()
+                db.executemany("UPDATE messages SET deleted_at=? WHERE id=?",
+                               [(stamp, m) for m in ids])
+                db.commit()
+                removed += len(ids)
+                log.info("Deleted %d/%d", removed, len(to_delete))
+        else:
+            def trash(msg_id):
+                gmail_call(gmail.get().users().messages().trash(userId="me", id=msg_id))
+            results = run_parallel(trash, to_delete, args.workers, deadline)
+            try:
+                for i, (msg_id, _, err) in enumerate(results, 1):
+                    if err is None or (isinstance(err, HttpError) and err.resp.status == 404):
+                        db.execute("UPDATE messages SET trashed_at=? WHERE id=?", (now(), msg_id))
+                        removed += 1
+                    else:
+                        failed += 1
+                        log.error("Trash failed %s: %s", msg_id, err)
+                    if i % 200 == 0:
+                        db.commit()
+            finally:
+                results.close()
+    finally:
+        db.commit()
+        save_gmail_rate(db)
+
+    log.info("Prune finished: %d attachment files saved, %d emails %s, %d failures",
+             saved_files, removed, "deleted" if args.permanent else "trashed", failed)
     print_summary(db)
     if failed:
         sys.exit(1)
@@ -1426,7 +1627,8 @@ def cmd_status(args):
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--mode", required=True, choices=["archive", "verify", "attachments", "cleanup", "status", "login", "import"])
+    p.add_argument("--mode", required=True, choices=["archive", "verify", "attachments", "prune", "cleanup", "status", "login",
+                            "import"])
     p.add_argument("--bucket", help="S3 bucket name (required for archive, verify and import)")
     p.add_argument("--region", default=None, help="AWS region, e.g. us-east-1")
     p.add_argument("--profile", default=None, help="AWS CLI profile name")
@@ -1463,9 +1665,12 @@ def parse_args(argv=None):
                    help="archive: list every message again instead of only new mail")
     p.add_argument("--reverify", action="store_true", help="verify: re-check already verified objects")
     p.add_argument("--confirm", action="store_true", help="cleanup: required to modify Gmail")
-    p.add_argument("--older-than", type=int, default=0, metavar="DAYS",
-                   help="cleanup: only remove mail older than DAYS days, keeping recent mail "
-                        "in Gmail (default 0 = all verified mail)")
+    p.add_argument("--older-than", type=int, default=None, metavar="DAYS",
+                   help="cleanup: only remove mail older than DAYS days (default 0 = all "
+                        "verified mail); prune: the age cutoff (default 1095 = 3 years)")
+    p.add_argument("--newer-than", type=int, default=0, metavar="DAYS",
+                   help="archive: only archive mail received in the last DAYS days "
+                        "(e.g. 1095 = 3 years; default 0 = all mail)")
     p.add_argument("--permanent", action="store_true",
                    help="cleanup: permanently delete instead of moving to Trash, freeing "
                         "space immediately (needs the full mail scope, token_full.json); "
@@ -1482,8 +1687,12 @@ def parse_args(argv=None):
                    help="cleanup: proceed even if some archived messages are unverified")
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args(argv)
-    if args.mode in ("archive", "verify", "attachments") and not args.bucket:
-        p.error("--bucket is required for archive, verify and attachments modes")
+    if args.mode in ("archive", "verify", "attachments", "prune") and not args.bucket:
+        p.error("--bucket is required for archive, verify, attachments and prune modes")
+    if args.older_than is None:
+        args.older_than = 1095 if args.mode == "prune" else 0
+    if args.mode == "prune" and args.older_than < 1:
+        p.error("prune needs --older-than of at least 1 day")
     if args.mode == "import" and not args.takeout:
         p.error("--takeout is required for import mode")
     if args.mode == "import" and not args.dry_run and not args.bucket:
@@ -1496,8 +1705,8 @@ def parse_args(argv=None):
         p.error("--rate must be more than 0 and at most 50")
     if not 1 <= args.workers <= 64:
         p.error("--workers must be between 1 and 64")
-    if args.limit < 0 or args.max_runtime < 0 or args.older_than < 0:
-        p.error("--limit, --max-runtime and --older-than must be 0 or more")
+    if args.limit < 0 or args.max_runtime < 0 or args.older_than < 0 or args.newer_than < 0:
+        p.error("--limit, --max-runtime, --older-than and --newer-than must be 0 or more")
     return args
 
 
@@ -1549,13 +1758,13 @@ def main(argv=None):
     # GitHub Actions cancels and timeouts send SIGTERM; handle it like Ctrl+C so
     # progress is committed before exiting.
     signal.signal(signal.SIGTERM, _raise_interrupt)
-    modifies_state = (args.mode in ("archive", "verify", "attachments", "cleanup", "import")
-                      and not args.dry_run)
+    modifies_state = (args.mode in ("archive", "verify", "attachments", "prune", "cleanup",
+                                    "import") and not args.dry_run)
     if args.sync_state:
         sync_state_down(args)
     try:
         {"archive": cmd_archive, "verify": cmd_verify, "attachments": cmd_attachments,
-         "cleanup": cmd_cleanup,
+         "prune": cmd_prune, "cleanup": cmd_cleanup,
          "status": cmd_status, "login": cmd_login, "import": cmd_import}[args.mode](args)
     except KeyboardInterrupt:
         log.warning("Interrupted; progress so far is saved. Run the same command to continue.")

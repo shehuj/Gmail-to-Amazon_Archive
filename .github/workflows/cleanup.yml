@@ -1,33 +1,37 @@
 name: Clean up Gmail mailbox
 
-# Removes archived *and verified* messages from Gmail to free up space.
-# By default only mail older than older_than_days is removed, so recent mail stays.
-#   - Normal mode moves the messages to Trash (Gmail empties it after 30 days).
-#   - permanent deletes them right away, freeing storage now (needs GMAIL_TOKEN_FULL).
-# Defaults to a dry run; a real run needs dry_run unchecked and confirm = TRASH
-# (or DELETE when permanent is checked).
+# For every email in Gmail older than older_than_days (default 3 years):
+#   1. saves its attachments to s3://<S3_BUCKET>/attachments/YYYY/MM/<gmail-id>/
+#   2. then deletes the email from Gmail. The email itself is not kept.
+# An email whose attachments fail to save is kept and retried on the next run.
+# Recent mail is untouched (the ingest workflow archives it in full).
+#
+# permanent (default) deletes right away, freeing storage now (needs GMAIL_TOKEN_FULL);
+# unchecked, emails go to Trash (GMAIL_TOKEN_MODIFY) and Gmail empties it after 30 days.
+# Defaults to a dry run; a real run needs dry_run unchecked and confirm = DELETE
+# (or TRASH when permanent is unchecked).
 
 on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: "Dry run: only report how many messages would be trashed"
+        description: "Dry run: only report how many emails and attachments would be processed"
         type: boolean
         default: true
       confirm:
-        description: "Type TRASH (or DELETE if permanent) to confirm a real run; ignored for dry runs"
+        description: "Type DELETE (or TRASH if permanent is unchecked) to confirm a real run; ignored for dry runs"
         required: false
         default: ""
       older_than_days:
-        description: "Only remove mail older than this many days (0 = all verified mail)"
+        description: "Clean up emails older than this many days (1095 = 3 years)"
         required: false
-        default: "365"
+        default: "1095"
       permanent:
-        description: "Permanently delete instead of moving to Trash (frees space now; cannot be undone in Gmail)"
+        description: "Permanently delete (frees space now; cannot be undone). Unchecked: move to Trash"
         type: boolean
-        default: false
+        default: true
       limit:
-        description: "Max messages to trash this run (0 = all verified messages)"
+        description: "Max emails to save attachments from, and to delete, this run (0 = no limit)"
         required: false
         default: "0"
       workers:
@@ -52,12 +56,13 @@ jobs:
   cleanup:
     runs-on: ubuntu-latest
     timeout-minutes: 350
-    # Store GMAIL_TOKEN_MODIFY (and GMAIL_TOKEN_FULL, for permanent runs) as secrets of
+    # Store GMAIL_TOKEN_FULL (and GMAIL_TOKEN_MODIFY, for Trash runs) as secrets of
     # this environment, and optionally add required reviewers to it, so only approved
     # cleanup runs can modify the mailbox.
     environment: mailbox-cleanup
     env:
       # Each setting can be a repository variable or a secret.
+      BUCKET: ${{ vars.S3_BUCKET || secrets.S3_BUCKET }}
       AWS_REGION: ${{ vars.AWS_REGION || secrets.AWS_REGION }}
       STATE_URI: s3://${{ vars.S3_BUCKET || secrets.S3_BUCKET }}/state/archive_state.sqlite3
       USE_OIDC_ROLE: ${{ secrets.AWS_ROLE_ARN != '' }}
@@ -70,9 +75,13 @@ jobs:
           OLDER_THAN: ${{ inputs.older_than_days }}
         run: |
           case "$OLDER_THAN" in ''|*[!0-9]*)
-            echo "::error::older_than_days must be a whole number of days (0 = no age filter)."
+            echo "::error::older_than_days must be a whole number of days."
             exit 1;;
           esac
+          if [ "$OLDER_THAN" -lt 1 ]; then
+            echo "::error::older_than_days must be at least 1."
+            exit 1
+          fi
           word=TRASH; [ "$PERMANENT" = "true" ] && word=DELETE
           if [ "$DRY_RUN" != "true" ] && [ "$CONFIRM" != "$word" ]; then
             echo "::error::Real cleanup requires the confirm input to be exactly $word."
@@ -84,10 +93,11 @@ jobs:
           S3_BUCKET: ${{ vars.S3_BUCKET || secrets.S3_BUCKET }}
           HAS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID != '' }}
           HAS_SECRET_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY != '' }}
-          HAS_GMAIL_TOKEN: ${{ (inputs.permanent && secrets.GMAIL_TOKEN_FULL != '') || (!inputs.permanent && secrets.GMAIL_TOKEN_MODIFY != '') }}
-          TOKEN_NAME: ${{ inputs.permanent && 'GMAIL_TOKEN_FULL' || 'GMAIL_TOKEN_MODIFY' }}
-          TOKEN_LOGIN: ${{ inputs.permanent && 'token_full.json from python archive.py --mode login --permanent' || 'token_modify.json from python archive.py --mode login' }}
-          NEED_GMAIL_TOKEN: ${{ !inputs.dry_run }}
+          # A dry run only lists mail, with the read-only token.
+          HAS_GMAIL_TOKEN: ${{ (inputs.dry_run && secrets.GMAIL_TOKEN_READONLY != '') || (!inputs.dry_run && inputs.permanent && secrets.GMAIL_TOKEN_FULL != '') || (!inputs.dry_run && !inputs.permanent && secrets.GMAIL_TOKEN_MODIFY != '') }}
+          TOKEN_NAME: ${{ inputs.dry_run && 'GMAIL_TOKEN_READONLY' || (inputs.permanent && 'GMAIL_TOKEN_FULL' || 'GMAIL_TOKEN_MODIFY') }}
+          TOKEN_LOGIN: ${{ inputs.dry_run && 'token_readonly.json from python archive.py --mode login' || (inputs.permanent && 'token_full.json from python archive.py --mode login --permanent' || 'token_modify.json from python archive.py --mode login') }}
+          NEED_GMAIL_TOKEN: true
         run: |
           missing=()
           [ -n "$AWS_REGION" ] || missing+=("AWS_REGION (repository variable or secret, e.g. us-east-1)")
@@ -137,22 +147,11 @@ jobs:
           fi
           aws s3 cp "$STATE_URI" archive_state.sqlite3
 
-      - name: Dry run
-        if: inputs.dry_run
-        env:
-          LIMIT: ${{ inputs.limit }}
-          OLDER_THAN: ${{ inputs.older_than_days }}
-          PERMANENT_FLAG: ${{ inputs.permanent && '--permanent' || '' }}
-        run: |
-          python archive.py --mode cleanup --dry-run ${PERMANENT_FLAG:+"$PERMANENT_FLAG"} \
-            --older-than "$OLDER_THAN" --limit "$LIMIT" | tee -a "$GITHUB_STEP_SUMMARY"
-
       - name: Write Gmail token
-        if: ${{ !inputs.dry_run }}
         env:
-          # The full-access token is only written for permanent runs.
-          GMAIL_TOKEN: ${{ inputs.permanent && secrets.GMAIL_TOKEN_FULL || secrets.GMAIL_TOKEN_MODIFY }}
-          TOKEN_FILE: ${{ inputs.permanent && 'token_full.json' || 'token_modify.json' }}
+          # Dry runs get the read-only token; the full-access token only permanent runs.
+          GMAIL_TOKEN: ${{ inputs.dry_run && secrets.GMAIL_TOKEN_READONLY || (inputs.permanent && secrets.GMAIL_TOKEN_FULL || secrets.GMAIL_TOKEN_MODIFY) }}
+          TOKEN_FILE: ${{ inputs.dry_run && 'token_readonly.json' || (inputs.permanent && 'token_full.json' || 'token_modify.json') }}
         run: |
           if [ -z "$GMAIL_TOKEN" ]; then
             echo "::error::Gmail token secret is not set. Run 'python archive.py --mode login' locally."
@@ -161,7 +160,17 @@ jobs:
           umask 077
           printf '%s' "$GMAIL_TOKEN" > "$TOKEN_FILE"
 
-      - name: Remove verified messages from Gmail
+      - name: Dry run
+        if: inputs.dry_run
+        env:
+          OLDER_THAN: ${{ inputs.older_than_days }}
+          PERMANENT_FLAG: ${{ inputs.permanent && '--permanent' || '' }}
+        run: |
+          python archive.py --mode prune --dry-run ${PERMANENT_FLAG:+"$PERMANENT_FLAG"} \
+            --bucket "$BUCKET" --region "$AWS_REGION" \
+            --older-than "$OLDER_THAN" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Save attachments, then delete old emails
         id: cleanup
         if: ${{ !inputs.dry_run }}
         env:
@@ -171,12 +180,13 @@ jobs:
           OLDER_THAN: ${{ inputs.older_than_days }}
           PERMANENT_FLAG: ${{ inputs.permanent && '--permanent' || '' }}
         run: |
-          python archive.py --mode cleanup --confirm --yes ${PERMANENT_FLAG:+"$PERMANENT_FLAG"} \
+          python archive.py --mode prune --confirm --yes ${PERMANENT_FLAG:+"$PERMANENT_FLAG"} \
+            --bucket "$BUCKET" --region "$AWS_REGION" \
             --older-than "$OLDER_THAN" --limit "$LIMIT" \
             --workers "$WORKERS" --max-runtime "$MAX_RUNTIME"
 
       - name: Upload state database
-        # Records which messages were trashed, even if the run failed part-way.
+        # Records saved attachments and deleted emails, even if the run failed part-way.
         if: always() && steps.state.outcome == 'success' && !inputs.dry_run
         run: |
           python -c "import sqlite3,sys; r=sqlite3.connect('archive_state.sqlite3').execute('PRAGMA integrity_check').fetchone()[0]; sys.exit(r != 'ok')"
