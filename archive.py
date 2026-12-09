@@ -10,6 +10,9 @@ Modes (run in this order):
            typed confirmation (or --yes). --older-than keeps recent mail in Gmail;
            --permanent deletes the messages instead of trashing them, to free
            space immediately.
+  attachments  Reads each verified .eml from S3 (no Gmail access) and saves its
+           attachments as separate objects under attachments/YYYY/MM/<gmail-id>/.
+           cleanup skips messages whose attachments are not extracted yet.
   import   Imports a Google Takeout export (.mbox, or the .zip/.tgz archives) into
            S3 without using the Gmail API quota. Use it for the bulk of a large
            mailbox; `archive` then picks up new mail.
@@ -28,6 +31,7 @@ import email.utils
 import hashlib
 import json
 import logging
+import mimetypes
 import os
 import random
 import re
@@ -85,11 +89,23 @@ CREATE TABLE IF NOT EXISTS messages (
     verify_error  TEXT,
     trashed_at    TEXT,
     deleted_at    TEXT,
+    attachments_at    TEXT,
+    attachments_error TEXT,
     error         TEXT,
     message_id_header TEXT,
     duplicate_of  TEXT,
     storage_class TEXT,
     source        TEXT
+);
+CREATE TABLE IF NOT EXISTS attachments (
+    message_id    TEXT NOT NULL,
+    s3_key        TEXT NOT NULL,
+    filename      TEXT,
+    content_type  TEXT,
+    size          INTEGER,
+    sha256        TEXT,
+    storage_class TEXT,
+    PRIMARY KEY (message_id, s3_key)
 );
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
@@ -108,7 +124,8 @@ def open_db(path):
     db.executescript(SCHEMA)
     # Add columns introduced after the first release to existing databases.
     columns = {r["name"] for r in db.execute("PRAGMA table_info(messages)")}
-    for column in ("message_id_header", "duplicate_of", "storage_class", "source", "deleted_at"):
+    for column in ("message_id_header", "duplicate_of", "storage_class", "source", "deleted_at",
+                   "attachments_at", "attachments_error"):
         if column not in columns:
             db.execute(f"ALTER TABLE messages ADD COLUMN {column} TEXT")
     db.executescript(
@@ -567,7 +584,8 @@ def record_stored(db, msg_id, r, source):
     db.execute(
         "UPDATE messages SET thread_id=COALESCE(?, thread_id), internal_date=?, s3_key=?, "
         "sha256=?, size=?, message_id_header=?, duplicate_of=?, archived_at=?, error=NULL, "
-        "verified_at=NULL, verify_error=NULL, storage_class=COALESCE(?, storage_class), "
+        "verified_at=NULL, verify_error=NULL, attachments_at=NULL, attachments_error=NULL, "
+        "storage_class=COALESCE(?, storage_class), "
         "source=? WHERE id=?",
         (r["thread_id"], r["internal_date"], r["key"], r["sha256"], r["size"],
          r["message_id"], r["duplicate_of"], now(), r["storage_class"], source, msg_id),
@@ -989,6 +1007,163 @@ def cmd_verify(args):
 
 
 # --------------------------------------------------------------------------- #
+# attachments
+# --------------------------------------------------------------------------- #
+
+UNSAFE_FILENAME = re.compile(r'[\x00-\x1f\x7f/\\]')
+
+
+def attachment_filename(part, index, used):
+    """A safe, unique (within one message) file name for an attachment part."""
+    name = part.get_filename() or ""
+    try:  # some clients send RFC 2047 encoded-words in the filename parameter
+        name = str(email.header.make_header(email.header.decode_header(name)))
+    except (email.errors.HeaderParseError, LookupError, UnicodeError, ValueError):
+        pass
+    name = UNSAFE_FILENAME.sub("_", name).strip().lstrip(".")
+    if not name:
+        ext = mimetypes.guess_extension(part.get_content_type()) or ".bin"
+        name = f"attachment-{index}{ext}"
+    stem, ext = os.path.splitext(name)
+    if len(name.encode()) > 200:  # keep S3 keys well under the 1,024-byte limit
+        stem = stem.encode()[:200 - len(ext.encode())].decode(errors="ignore")
+        name = stem + ext
+    candidate, n = name, 2
+    while candidate.lower() in used:
+        candidate = f"{stem}-{n}{ext}"
+        n += 1
+    used.add(candidate.lower())
+    return candidate
+
+
+def iter_attachments(raw):
+    """Yield (filename, content_type, payload) for each attachment in a raw message.
+
+    An attachment is any non-multipart part with a file name or an "attachment"
+    disposition, including inline images that carry a file name. Attachments of
+    attached emails are extracted too.
+    """
+    msg = email.message_from_bytes(raw)
+    used = set()
+    index = 0
+    for part in msg.walk():
+        if part.is_multipart():
+            continue
+        if not part.get_filename() and part.get_content_disposition() != "attachment":
+            continue
+        payload = part.get_payload(decode=True)
+        if payload is None:
+            continue
+        index += 1
+        yield attachment_filename(part, index, used), part.get_content_type(), payload
+
+
+def attachment_key(prefix, msg_id, internal_date_ms, filename):
+    dt = datetime.fromtimestamp(internal_date_ms / 1000, tz=timezone.utc)
+    return f"{prefix.rstrip('/')}/{dt:%Y/%m}/{msg_id}/{filename}"
+
+
+def extract_attachments(args, s3, r):
+    """Download one archived message from S3 and upload its attachments. Worker thread."""
+    raw = s3.get_object(Bucket=args.bucket, Key=r["s3_key"])["Body"].read()
+    if hashlib.sha256(raw).hexdigest() != r["sha256"]:
+        raise ValueError("archived object no longer matches its SHA-256; run verify")
+    saved = []
+    for filename, content_type, payload in iter_attachments(raw):
+        digest = hashlib.sha256(payload).hexdigest()
+        key = attachment_key(args.attachments_prefix, r["id"], r["internal_date"] or 0, filename)
+        storage_class = args.storage_class or "STANDARD"
+        if s3_has_object(s3, args.bucket, key, digest):
+            storage_class = None  # uploaded by an earlier run; class unknown here
+        else:
+            put = dict(
+                Bucket=args.bucket,
+                Key=key,
+                Body=payload,
+                ContentType=content_type,
+                ChecksumSHA256=base64.b64encode(bytes.fromhex(digest)).decode(),
+                Metadata={
+                    "gmail-id": r["id"],
+                    "source-key": r["s3_key"],
+                    "filename": metadata_ascii(filename)[:1000],
+                    "sha256": digest,
+                },
+            )
+            if args.kms_key_id:
+                put.update(ServerSideEncryption="aws:kms", SSEKMSKeyId=args.kms_key_id)
+            else:
+                put.update(ServerSideEncryption="AES256")
+            if args.storage_class:
+                put["StorageClass"] = args.storage_class
+            s3.put_object(**put)
+        saved.append(dict(key=key, filename=filename, content_type=content_type,
+                          size=len(payload), sha256=digest, storage_class=storage_class))
+    return saved
+
+
+def cmd_attachments(args):
+    db = open_db(args.db)
+    s3 = s3_client(args)
+    check_bucket(s3, args.bucket)
+
+    # Only originals: duplicates share their original's S3 object.
+    sql = (
+        "SELECT id, s3_key, sha256, internal_date FROM messages "
+        "WHERE verified_at IS NOT NULL AND duplicate_of IS NULL AND attachments_at IS NULL "
+        "ORDER BY internal_date"
+    )
+    if args.limit:
+        sql += f" LIMIT {int(args.limit)}"
+    rows = db.execute(sql).fetchall()
+    log.info("%d verified messages to extract attachments from, under s3://%s/%s/",
+             len(rows), args.bucket, args.attachments_prefix.rstrip("/"))
+
+    progress = Progress(len(rows), "Attachments")
+    found = nbytes = failed = 0
+    results = run_parallel(lambda r: extract_attachments(args, s3, r), rows, args.workers,
+                           deadline_for(args))
+    try:
+        for i, (r, saved, err) in enumerate(results, 1):
+            if err is None:
+                db.execute("DELETE FROM attachments WHERE message_id=?", (r["id"],))
+                db.executemany(
+                    "INSERT INTO attachments (message_id, s3_key, filename, content_type, "
+                    "size, sha256, storage_class) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    [(r["id"], a["key"], a["filename"], a["content_type"], a["size"],
+                      a["sha256"], a["storage_class"]) for a in saved],
+                )
+                db.execute("UPDATE messages SET attachments_at=?, attachments_error=NULL "
+                           "WHERE id=?", (now(), r["id"]))
+                found += len(saved)
+                nbytes += sum(a["size"] for a in saved)
+            else:
+                failed += 1
+                msg = f"{type(err).__name__}: {err}"[:500]
+                db.execute("UPDATE messages SET attachments_error=? WHERE id=?", (msg, r["id"]))
+                log.error("Attachments failed %s: %s", r["id"], msg)
+            if i % 200 == 0:
+                db.commit()
+            progress.log(i, failed)
+    finally:
+        results.close()  # stop the worker pool
+        db.commit()
+
+    # Duplicates have the same attachments as their original.
+    db.execute(
+        "UPDATE messages SET attachments_at = "
+        "(SELECT o.attachments_at FROM messages o WHERE o.id = messages.duplicate_of) "
+        "WHERE duplicate_of IS NOT NULL AND archived_at IS NOT NULL"
+    )
+    db.commit()
+
+    log.info("Attachments finished: %d saved (%s) from %d messages, %d failed",
+             found, human_bytes(nbytes), len(rows) - failed, failed)
+    print_summary(db)
+    if failed:
+        sys.exit(1)
+
+
+# --------------------------------------------------------------------------- #
 # cleanup
 # --------------------------------------------------------------------------- #
 
@@ -1006,6 +1181,8 @@ def cleanup_candidates(db, args):
         "(error IS NULL OR error != ?)",  # already gone from Gmail
     ]
     params = [NOT_FOUND]
+    if not args.allow_unextracted:
+        where.append("attachments_at IS NOT NULL")
     if not args.permanent:
         where.append("trashed_at IS NULL")
     if args.older_than:
@@ -1032,6 +1209,14 @@ def cmd_cleanup(args):
         )
 
     rows = cleanup_candidates(db, args)
+    if not args.allow_unextracted:
+        args.allow_unextracted = True
+        waiting = len(cleanup_candidates(db, args)) - len(rows)
+        args.allow_unextracted = False
+        if waiting:
+            log.warning("%d messages skipped because their attachments are not extracted "
+                        "yet. Run --mode attachments first (or pass --allow-unextracted).",
+                        waiting)
     if not rows:
         log.info("Nothing to clean up.")
         return
@@ -1170,6 +1355,22 @@ def estimate_cost(db):
         requests += r["verified_bytes"] / GB * price["retrieval"]
         objects += r["n"]
         reads += n_reads
+    for r in db.execute(
+        "SELECT COALESCE(storage_class, 'STANDARD') AS cls, COUNT(*) AS n, "
+        "COALESCE(SUM(size), 0) AS bytes FROM attachments GROUP BY cls"
+    ):
+        price = S3_PRICES.get(r["cls"], S3_PRICES["STANDARD"])
+        billable = r["bytes"]
+        if price["min_size"]:
+            billable = db.execute(
+                "SELECT COALESCE(SUM(MAX(size, ?)), 0) FROM attachments "
+                "WHERE COALESCE(storage_class, 'STANDARD') = ?",
+                (price["min_size"], r["cls"]),
+            ).fetchone()[0]
+        monthly += billable / GB * price["storage"]
+        requests += r["n"] * (price["put"] + price["get"]) / 1000
+        objects += r["n"]
+        reads += r["n"]
     return monthly, requests, objects, reads
 
 
@@ -1193,6 +1394,10 @@ def print_summary(db):
         f"  verify errors:  {q('SELECT COUNT(*) FROM messages WHERE verify_error IS NOT NULL')}\n"
         f"  trashed:        {q('SELECT COUNT(*) FROM messages WHERE trashed_at IS NOT NULL')}\n"
         f"  deleted:        {q('SELECT COUNT(*) FROM messages WHERE deleted_at IS NOT NULL')}\n"
+        f"  attachments extracted: {q('SELECT COUNT(*) FROM messages WHERE attachments_at IS NOT NULL')} messages, "
+        f"{q('SELECT COUNT(*) FROM attachments')} files "
+        f"({human_bytes(q('SELECT COALESCE(SUM(size), 0) FROM attachments'))})\n"
+        f"  attachment errors: {q('SELECT COUNT(*) FROM messages WHERE attachments_at IS NULL AND attachments_error IS NOT NULL')}\n"
         f"  bytes in S3:    {in_s3} ({human_bytes(in_s3)})\n"
         "\nEstimated AWS cost (S3 list prices, us-east-1)\n"
         f"  storage:        {usd(monthly)} per month\n"
@@ -1221,11 +1426,13 @@ def cmd_status(args):
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--mode", required=True, choices=["archive", "verify", "cleanup", "status", "login", "import"])
+    p.add_argument("--mode", required=True, choices=["archive", "verify", "attachments", "cleanup", "status", "login", "import"])
     p.add_argument("--bucket", help="S3 bucket name (required for archive, verify and import)")
     p.add_argument("--region", default=None, help="AWS region, e.g. us-east-1")
     p.add_argument("--profile", default=None, help="AWS CLI profile name")
     p.add_argument("--prefix", default="gmail", help="S3 key prefix (default: gmail)")
+    p.add_argument("--attachments-prefix", default="attachments",
+                   help="attachments: S3 key prefix for extracted attachments (default: attachments)")
     p.add_argument("--db", default="archive_state.sqlite3", help="Local state database")
     p.add_argument("--credentials", default="credentials.json", help="Google OAuth client file")
     p.add_argument("--query", default="",
@@ -1269,12 +1476,14 @@ def parse_args(argv=None):
                    help="archive/verify/cleanup: stop cleanly after N minutes (resume later)")
     p.add_argument("--dry-run", action="store_true",
                    help="cleanup: show what would be trashed; import: report what would be imported")
+    p.add_argument("--allow-unextracted", action="store_true",
+                   help="cleanup: also remove messages whose attachments were not extracted")
     p.add_argument("--allow-partial", action="store_true",
                    help="cleanup: proceed even if some archived messages are unverified")
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args(argv)
-    if args.mode in ("archive", "verify") and not args.bucket:
-        p.error("--bucket is required for archive and verify modes")
+    if args.mode in ("archive", "verify", "attachments") and not args.bucket:
+        p.error("--bucket is required for archive, verify and attachments modes")
     if args.mode == "import" and not args.takeout:
         p.error("--takeout is required for import mode")
     if args.mode == "import" and not args.dry_run and not args.bucket:
@@ -1340,11 +1549,13 @@ def main(argv=None):
     # GitHub Actions cancels and timeouts send SIGTERM; handle it like Ctrl+C so
     # progress is committed before exiting.
     signal.signal(signal.SIGTERM, _raise_interrupt)
-    modifies_state = args.mode in ("archive", "verify", "cleanup", "import") and not args.dry_run
+    modifies_state = (args.mode in ("archive", "verify", "attachments", "cleanup", "import")
+                      and not args.dry_run)
     if args.sync_state:
         sync_state_down(args)
     try:
-        {"archive": cmd_archive, "verify": cmd_verify, "cleanup": cmd_cleanup,
+        {"archive": cmd_archive, "verify": cmd_verify, "attachments": cmd_attachments,
+         "cleanup": cmd_cleanup,
          "status": cmd_status, "login": cmd_login, "import": cmd_import}[args.mode](args)
     except KeyboardInterrupt:
         log.warning("Interrupted; progress so far is saved. Run the same command to continue.")
