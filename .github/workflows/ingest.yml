@@ -1,7 +1,8 @@
 name: Ingest Gmail to S3
 
-# Archives Gmail messages to S3 (read-only Gmail access), then verifies the upload
-# and previews what the cleanup workflow would remove. Never modifies Gmail.
+# Archives Gmail messages to S3 (read-only Gmail access), verifies the upload,
+# extracts attachments to s3://<S3_BUCKET>/attachments/YYYY/MM/<gmail-id>/, and
+# previews what the cleanup workflow would remove. Never modifies Gmail.
 # State is kept in S3 at s3://<S3_BUCKET>/state/archive_state.sqlite3 between runs.
 #
 # Also runs weekly with the defaults below, so new mail is archived and the job
@@ -36,6 +37,10 @@ on:
         default: "300"
       run_verify:
         description: "Verify uploaded objects after archiving"
+        type: boolean
+        default: true
+      run_attachments:
+        description: "Extract attachments of verified messages to the attachments/ prefix (cleanup only removes messages whose attachments are extracted)"
         type: boolean
         default: true
       cleanup_older_than_days:
@@ -160,6 +165,24 @@ jobs:
           fi
           python archive.py --mode verify \
             --bucket "$BUCKET" --region "$AWS_REGION" \
+            --workers "$WORKERS" --max-runtime "$remaining"
+
+      - name: Extract attachments
+        # Reads the archived .eml files from S3; uses no Gmail quota.
+        # Scheduled runs have no inputs and always extract.
+        if: github.event_name == 'schedule' || inputs.run_attachments
+        env:
+          WORKERS: ${{ inputs.workers || '8' }}
+          MAX_RUNTIME: ${{ inputs.max_runtime || '300' }}
+          STORAGE_CLASS: ${{ inputs.storage_class || 'STANDARD' }}
+        run: |
+          remaining=$(( MAX_RUNTIME - ($(date +%s) - JOB_START) / 60 ))
+          if [ "$remaining" -le 5 ]; then
+            echo "::warning::No time left to extract attachments this run; run the workflow again to continue."
+            exit 0
+          fi
+          python archive.py --mode attachments \
+            --bucket "$BUCKET" --region "$AWS_REGION" --storage-class "$STORAGE_CLASS" \
             --workers "$WORKERS" --max-runtime "$remaining"
 
       - name: Cleanup preview

@@ -28,7 +28,8 @@ The migration runs in separate, resumable stages:
 | --- | --- | --- |
 | `archive` | read-only | Downloads each message in raw RFC 822 form (headers, body and attachments) and uploads it to S3 as a `.eml` file. Records its SHA-256 checksum. |
 | `verify` | none | Downloads every archived object from S3 and compares its SHA-256 and size with the local manifest. |
-| `cleanup` | modify (full for `--permanent`) | Moves **verified** messages to Gmail Trash, or with `--permanent` deletes them to free space immediately. `--older-than DAYS` keeps recent mail in Gmail. |
+| `attachments` | none | Reads each verified `.eml` from S3 and saves its attachments as separate files under `attachments/YYYY/MM/<gmail-message-id>/`. |
+| `cleanup` | modify (full for `--permanent`) | Moves **verified** messages to Gmail Trash, or with `--permanent` deletes them to free space immediately. `--older-than DAYS` keeps recent mail in Gmail. Only removes messages whose attachments were extracted. |
 | `status` | none | Prints counts of listed, archived, verified and trashed messages. |
 | `import` | none | Imports a Google Takeout export (`.mbox`, or the `.zip`/`.tgz` archives) into S3 without using the Gmail API quota. See [Bulk import with Google Takeout](#bulk-import-with-google-takeout). |
 | `login` | all | Authorizes the read-only and modify scopes (plus full access with `--permanent`) in a browser and saves the token files, e.g. for GitHub Actions secrets. |
@@ -37,6 +38,7 @@ Objects are stored as:
 
 ```text
 s3://YOUR_BUCKET/gmail/YYYY/MM/<gmail-message-id>.eml
+s3://YOUR_BUCKET/attachments/YYYY/MM/<gmail-message-id>/<filename>
 ```
 
 Each object is encrypted at rest (SSE-S3 by default, or SSE-KMS). It carries metadata
@@ -73,9 +75,9 @@ How duplicates are handled after archiving:
 
 | File | Purpose |
 | --- | --- |
-| `archive.py` | Archive, import, verify, gated cleanup, status and login modes |
+| `archive.py` | Archive, import, verify, attachments, gated cleanup, status and login modes |
 | `requirements.txt` | Python dependencies |
-| `.github/workflows/ingest.yml` | GitHub Actions workflow, weekly or on demand: archive + verify + cleanup preview |
+| `.github/workflows/ingest.yml` | GitHub Actions workflow, weekly or on demand: archive + verify + extract attachments + cleanup preview |
 | `.github/workflows/cleanup.yml` | Manually triggered GitHub Actions workflow: remove old, verified mail from Gmail (Trash or permanent) |
 | `aws/` | IAM trust and permissions policies for the GitHub Actions role, and the S3 lifecycle rule |
 | `PRIVACY.md` | Privacy policy, linked from the Google OAuth consent screen |
@@ -254,9 +256,46 @@ open <id>.eml    # opens in Apple Mail
 
 Pick some messages that have attachments. Check that the attachments open.
 
-### Step 4: Cleanup (frees space in Gmail)
+### Step 4: Extract attachments
 
-Only run this after verification passes. Use `--older-than` to keep recent mail
+Save every attachment as its own file in S3, so you can browse and download
+attachments without opening the emails:
+
+```bash
+python archive.py --mode attachments --bucket YOUR_BUCKET --region us-east-1
+```
+
+Attachments are stored by the month the email was received:
+
+```text
+s3://YOUR_BUCKET/attachments/2019/06/<gmail-message-id>/report.pdf
+```
+
+How extraction works:
+
+- **No Gmail access.** It reads the archived `.eml` files from S3, so it uses no
+  Gmail quota and works for messages already removed from Gmail.
+- **Only verified messages.** Each `.eml` is checked against its SHA-256 before
+  extraction.
+- **What counts as an attachment.** Any part with a file name or an "attachment"
+  disposition, including inline images with a file name (e.g. signature logos)
+  and the attachments of forwarded emails.
+- **Safe, unique names.** Slashes and control characters are replaced with `_`;
+  two attachments with the same name in one email become `report.pdf` and
+  `report-2.pdf`. A part without a name is saved as `attachment-N.<ext>`.
+- **Encrypted and checksummed** the same way as the emails, with the same
+  `--storage-class` and `--kms-key-id` options.
+- **Indexed.** The state database lists every file in the `attachments` table
+  (message ID, S3 key, file name, type, size, SHA-256).
+- **Resumable.** Re-runs skip messages already done. Duplicates are marked done
+  with their original.
+
+The emails in `gmail/` keep their attachments too, so attachment bytes are stored
+twice. The `status` cost estimate includes them.
+
+### Step 5: Cleanup (frees space in Gmail)
+
+Only run this after verification and attachment extraction. Use `--older-than` to keep recent mail
 in Gmail and remove only older mail that is safely in S3. First preview what
 would be removed, and how much space it frees:
 
@@ -289,6 +328,8 @@ Cleanup has these safeguards:
 - It requires `--confirm`, plus typing `TRASH <count>` (or `DELETE <count>` with
   `--permanent`) at the prompt. For automation, `--yes` replaces the prompt.
 - It only removes messages that are recorded as verified in the local database.
+- It skips messages whose attachments were not extracted, and says how many it
+  skipped. Use `--allow-unextracted` to override.
 - With `--older-than`, messages with an unknown date are never removed.
 - Without `--permanent` it never empties Trash. Gmail permanently deletes Trash items after 30 days.
 - The full-access token used by `--permanent` is kept in its own file
@@ -395,8 +436,8 @@ Check your AWS bill for actual charges.
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--mode` | (required) | `archive`, `import`, `verify`, `cleanup`, `status` or `login` |
-| `--bucket` | (none) | S3 bucket. Required for `archive`, `verify` and `import` (except an `import` dry run without `--sync-state`). |
+| `--mode` | (required) | `archive`, `import`, `verify`, `attachments`, `cleanup`, `status` or `login` |
+| `--bucket` | (none) | S3 bucket. Required for `archive`, `verify`, `attachments` and `import` (except an `import` dry run without `--sync-state`). |
 | `--region` | AWS config | AWS region, e.g. `us-east-1` |
 | `--profile` | AWS default | AWS CLI profile name |
 | `--prefix` | `gmail` | S3 key prefix |
@@ -416,10 +457,12 @@ Check your AWS bill for actual charges.
 | `--reverify` | off | `verify`: re-check objects that already passed |
 | `--dry-run` | off | `cleanup` and `import`: report what would happen, change nothing |
 | `--confirm` | off | `cleanup`: required to modify Gmail |
+| `--attachments-prefix` | `attachments` | `attachments`: S3 key prefix for extracted attachments |
+| `--allow-unextracted` | off | `cleanup`: also remove messages whose attachments were not extracted |
 | `--older-than` | 0 (all) | `cleanup`: only remove mail older than N days, keeping recent mail in Gmail |
 | `--permanent` | off | `cleanup`: permanently delete instead of moving to Trash, freeing space now. Includes mail already in Trash. Needs `token_full.json`. `login`: also authorize full access. |
 | `--yes` | off | `cleanup`: skip the typed confirmation, for automation. Requires `--confirm`. |
-| `--max-runtime` | 0 (no limit) | Stop `archive`, `verify` or `cleanup` cleanly after N minutes. Run again to continue. |
+| `--max-runtime` | 0 (no limit) | Stop `archive`, `verify`, `attachments` or `cleanup` cleanly after N minutes. Run again to continue. |
 | `--allow-partial` | off | `cleanup`: proceed even if some messages are unverified |
 | `-v`, `--verbose` | off | Debug logging |
 
@@ -496,7 +539,7 @@ Two workflows run the tool from GitHub. Both can be triggered manually from the
 
 | Workflow | Gmail access | What it does |
 | --- | --- | --- |
-| **Ingest Gmail to S3** (`ingest.yml`) | read-only | Runs `archive`, then `verify`, then a cleanup **dry run** whose result appears in the job summary. Each run picks up mail that arrived since the last run. Runs every Monday at 06:00 UTC with the defaults, and on demand. Inputs: `query`, `limit`, `workers`, `storage_class`, `max_runtime`, `run_verify`, `cleanup_older_than_days`. |
+| **Ingest Gmail to S3** (`ingest.yml`) | read-only | Runs `archive`, then `verify`, then `attachments`, then a cleanup **dry run** whose result appears in the job summary. Each run picks up mail that arrived since the last run. Runs every Monday at 06:00 UTC with the defaults, and on demand. Inputs: `query`, `limit`, `workers`, `storage_class`, `max_runtime`, `run_verify`, `run_attachments`, `cleanup_older_than_days`. |
 | **Clean up Gmail mailbox** (`cleanup.yml`) | modify, or full for `permanent` | Runs `cleanup` for mail older than `older_than_days` (default 365). Defaults to a dry run. A real run needs `dry_run` unchecked and `confirm` set to exactly `TRASH`, or `DELETE` when `permanent` is checked. Never runs on a schedule. |
 
 How the workflows behave:
