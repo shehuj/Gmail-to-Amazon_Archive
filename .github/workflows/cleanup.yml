@@ -54,6 +54,12 @@ concurrency:
   group: gmail-archive-state
   cancel-in-progress: false
 
+# An explicit `shell: bash` runs steps with -eo pipefail (GitHub's implicit default is
+# only -e), so a failing command piped into `tee` still fails the step.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   cleanup:
     runs-on: ubuntu-latest
