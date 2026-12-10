@@ -17,6 +17,11 @@ Modes (run in this order):
            attachments of each email to attachments/YYYY/MM/<gmail-id>/, then
            deletes the emails from Gmail. The emails themselves are not archived.
            Use with `archive --newer-than` so only recent mail is archived in full.
+           Photos, videos and audio go to photos/, videos/ and audio/ instead of
+           attachments/ (same YYYY/MM/<gmail-id>/ layout), in every mode.
+  sort-media  Moves photos, videos and audio already under attachments/ into
+           photos/, videos/ and audio/ (server-side S3 copy, checked, then the
+           original is deleted). --dry-run shows what would move.
   import   Imports a Google Takeout export (.mbox, or the .zip/.tgz archives) into
            S3 without using the Gmail API quota. Use it for the bulk of a large
            mailbox; `archive` then picks up new mail.
@@ -1073,6 +1078,40 @@ def attachment_key(prefix, msg_id, internal_date_ms, filename):
     return f"{prefix.rstrip('/')}/{dt:%Y/%m}/{msg_id}/{filename}"
 
 
+# Extensions the mimetypes module may not know, or maps to a non-media type.
+MEDIA_EXTENSIONS = {
+    "photos": {".heic", ".heif", ".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp",
+               ".tif", ".tiff", ".dng", ".cr2", ".nef", ".arw"},
+    "videos": {".mov", ".mp4", ".m4v", ".avi", ".mkv", ".wmv", ".3gp", ".3g2", ".mts",
+               ".webm", ".mpg", ".mpeg"},
+    "audio": {".mp3", ".m4a", ".aac", ".wav", ".amr", ".ogg", ".oga", ".opus", ".flac",
+              ".wma", ".aif", ".aiff", ".caf"},
+}
+GENERIC_CONTENT_TYPES = {"", "application/octet-stream", "application/x-download",
+                         "application/download", "application/force-download"}
+
+
+def media_kind(content_type, filename):
+    """'photos', 'videos', 'audio' or None, from the MIME type (or the file extension
+    when the sender used a generic type such as application/octet-stream)."""
+    content_type = (content_type or "").lower().split(";")[0].strip()
+    if content_type in GENERIC_CONTENT_TYPES:
+        ext = os.path.splitext(filename or "")[1].lower()
+        for kind, exts in MEDIA_EXTENSIONS.items():
+            if ext in exts:
+                return kind
+        content_type = (mimetypes.guess_type(filename or "")[0] or "").lower()
+    major = content_type.split("/")[0]
+    return {"image": "photos", "video": "videos", "audio": "audio"}.get(major)
+
+
+def attachment_prefix(args, content_type, filename):
+    """S3 prefix for an attachment: photos, videos and audio each get their own."""
+    kind = media_kind(content_type, filename)
+    return {"photos": args.photos_prefix, "videos": args.videos_prefix,
+            "audio": args.audio_prefix}.get(kind, args.attachments_prefix)
+
+
 def read_archived(args, s3, r):
     """Raw bytes of an archived message from S3, checked against its SHA-256."""
     raw = s3.get_object(Bucket=args.bucket, Key=r["s3_key"])["Body"].read()
@@ -1091,7 +1130,8 @@ def save_attachments(args, s3, msg_id, internal_date, raw):
     saved = []
     for filename, content_type, payload in iter_attachments(raw):
         digest = hashlib.sha256(payload).hexdigest()
-        key = attachment_key(args.attachments_prefix, msg_id, internal_date, filename)
+        key = attachment_key(attachment_prefix(args, content_type, filename),
+                             msg_id, internal_date, filename)
         storage_class = args.storage_class or "STANDARD"
         if s3_has_object(s3, args.bucket, key, digest):
             storage_class = None  # uploaded by an earlier run; class unknown here
@@ -1188,6 +1228,89 @@ def cmd_attachments(args):
         sys.exit(1)
 
 
+def move_object(args, s3, src, dst, storage_class, sha256):
+    """Server-side copy src -> dst in the bucket, check the copy, then delete src.
+
+    Metadata, content type and encryption are kept. If the run stops between the copy
+    and the delete, the next run copies again and finishes the move.
+    """
+    copy = dict(Bucket=args.bucket, Key=dst, MetadataDirective="COPY",
+                CopySource={"Bucket": args.bucket, "Key": src},
+                ChecksumAlgorithm="SHA256")
+    if args.kms_key_id:
+        copy.update(ServerSideEncryption="aws:kms", SSEKMSKeyId=args.kms_key_id)
+    else:
+        copy.update(ServerSideEncryption="AES256")
+    storage_class = args.storage_class or storage_class
+    if storage_class and storage_class != "STANDARD":
+        copy["StorageClass"] = storage_class
+    src_head = s3.head_object(Bucket=args.bucket, Key=src)
+    s3.copy_object(**copy)
+    dst_head = s3.head_object(Bucket=args.bucket, Key=dst)
+    expected = sha256 or src_head.get("Metadata", {}).get("sha256")
+    if (dst_head["ContentLength"] != src_head["ContentLength"]
+            or dst_head.get("Metadata", {}).get("sha256") != expected):
+        raise ValueError(f"copy of {src} does not match the original; original kept")
+    s3.delete_object(Bucket=args.bucket, Key=src)
+
+
+def cmd_sort_media(args):
+    """Move photos, videos and audio out of the attachments prefix into their own."""
+    db = open_db(args.db)
+    s3 = s3_client(args)
+    check_bucket(s3, args.bucket)
+    base = args.attachments_prefix.rstrip("/") + "/"
+    known = {r["s3_key"]: r for r in db.execute(
+        "SELECT s3_key, content_type, sha256 FROM attachments WHERE substr(s3_key, 1, ?) = ?",
+        (len(base), base))}
+
+    moves = []  # (src, dst, kind, size, storage_class, sha256)
+    for page in s3.get_paginator("list_objects_v2").paginate(Bucket=args.bucket, Prefix=base):
+        for obj in page.get("Contents", []):
+            src = obj["Key"]
+            row = known.get(src)
+            kind = media_kind(row["content_type"] if row else "", src.rsplit("/", 1)[-1])
+            if not kind:
+                continue
+            prefix = {"photos": args.photos_prefix, "videos": args.videos_prefix,
+                      "audio": args.audio_prefix}[kind].rstrip("/")
+            moves.append((src, f"{prefix}/{src[len(base):]}", kind, obj["Size"],
+                          obj.get("StorageClass"), row["sha256"] if row else None))
+    if args.limit:
+        moves = moves[:args.limit]
+
+    for kind in ("photos", "videos", "audio"):
+        files = [m for m in moves if m[2] == kind]
+        log.info("%s: %d files (%s) to move from s3://%s/%s to s3://%s/%s/", kind,
+                 len(files), human_bytes(sum(m[3] for m in files)), args.bucket, base,
+                 args.bucket, getattr(args, f"{kind}_prefix").rstrip("/"))
+    if args.dry_run or not moves:
+        log.info("Dry run: nothing moved." if args.dry_run else "Nothing to move.")
+        return
+
+    moved = failed = 0
+    progress = Progress(len(moves), "Moving")
+    results = run_parallel(lambda m: move_object(args, s3, m[0], m[1], m[4], m[5]),
+                           moves, args.workers, deadline_for(args))
+    try:
+        for i, (m, _, err) in enumerate(results, 1):
+            if err is None:
+                db.execute("UPDATE attachments SET s3_key=? WHERE s3_key=?", (m[1], m[0]))
+                moved += 1
+            else:
+                failed += 1
+                log.error("Move failed %s: %s", m[0], err)
+            if i % 200 == 0:
+                db.commit()
+            progress.log(i, failed)
+    finally:
+        results.close()
+        db.commit()
+    log.info("Sort finished: %d files moved, %d failed (kept in place)", moved, failed)
+    if failed:
+        sys.exit(1)
+
+
 # --------------------------------------------------------------------------- #
 # prune (old mail: save attachments, then delete from Gmail)
 # --------------------------------------------------------------------------- #
@@ -1277,7 +1400,8 @@ def cmd_prune(args):
 
     if args.dry_run:
         print(f"Would save attachments of {len(to_extract)} emails to "
-              f"s3://{args.bucket}/{args.attachments_prefix.rstrip('/')}/YYYY/MM/, then "
+              f"s3://{args.bucket}/ (photos, videos and audio under their own prefixes, "
+              f"other files under {args.attachments_prefix.rstrip('/')}/; by YYYY/MM), then "
               f"{'permanently delete' if args.permanent else 'move to Trash'} up to "
               f"{len(old)} emails.")
         print("Dry run: no changes made.")
@@ -1652,14 +1776,20 @@ def cmd_status(args):
 
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--mode", required=True, choices=["archive", "verify", "attachments", "prune", "cleanup", "status", "login",
-                            "import"])
+    p.add_argument("--mode", required=True, choices=["archive", "verify", "attachments", "prune", "sort-media", "cleanup",
+                            "status", "login", "import"])
     p.add_argument("--bucket", help="S3 bucket name (required for archive, verify and import)")
     p.add_argument("--region", default=None, help="AWS region, e.g. us-east-1")
     p.add_argument("--profile", default=None, help="AWS CLI profile name")
     p.add_argument("--prefix", default="gmail", help="S3 key prefix (default: gmail)")
     p.add_argument("--attachments-prefix", default="attachments",
                    help="attachments: S3 key prefix for extracted attachments (default: attachments)")
+    p.add_argument("--photos-prefix", default="photos",
+                   help="S3 key prefix for image attachments (default: photos)")
+    p.add_argument("--videos-prefix", default="videos",
+                   help="S3 key prefix for video attachments (default: videos)")
+    p.add_argument("--audio-prefix", default="audio",
+                   help="S3 key prefix for audio attachments (default: audio)")
     p.add_argument("--db", default="archive_state.sqlite3", help="Local state database")
     p.add_argument("--credentials", default="credentials.json", help="Google OAuth client file")
     p.add_argument("--query", default="",
@@ -1712,8 +1842,13 @@ def parse_args(argv=None):
                    help="cleanup: proceed even if some archived messages are unverified")
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args(argv)
-    if args.mode in ("archive", "verify", "attachments", "prune") and not args.bucket:
-        p.error("--bucket is required for archive, verify, attachments and prune modes")
+    if args.mode in ("archive", "verify", "attachments", "prune", "sort-media") and not args.bucket:
+        p.error("--bucket is required for archive, verify, attachments, prune and sort-media modes")
+    prefixes = [x.strip("/") for x in (args.attachments_prefix, args.photos_prefix,
+                                       args.videos_prefix, args.audio_prefix)]
+    if any(not x for x in prefixes) or len(set(prefixes)) < len(prefixes):
+        p.error("--attachments-prefix, --photos-prefix, --videos-prefix and --audio-prefix "
+                "must be different and not empty")
     if args.older_than is None:
         args.older_than = 1095 if args.mode == "prune" else 0
     if args.mode == "prune" and args.older_than < 1:
@@ -1783,13 +1918,13 @@ def main(argv=None):
     # GitHub Actions cancels and timeouts send SIGTERM; handle it like Ctrl+C so
     # progress is committed before exiting.
     signal.signal(signal.SIGTERM, _raise_interrupt)
-    modifies_state = (args.mode in ("archive", "verify", "attachments", "prune", "cleanup",
-                                    "import") and not args.dry_run)
+    modifies_state = (args.mode in ("archive", "verify", "attachments", "prune", "sort-media",
+                                    "cleanup", "import") and not args.dry_run)
     if args.sync_state:
         sync_state_down(args)
     try:
         {"archive": cmd_archive, "verify": cmd_verify, "attachments": cmd_attachments,
-         "prune": cmd_prune, "cleanup": cmd_cleanup,
+         "prune": cmd_prune, "sort-media": cmd_sort_media, "cleanup": cmd_cleanup,
          "status": cmd_status, "login": cmd_login, "import": cmd_import}[args.mode](args)
     except KeyboardInterrupt:
         log.warning("Interrupted; progress so far is saved. Run the same command to continue.")
