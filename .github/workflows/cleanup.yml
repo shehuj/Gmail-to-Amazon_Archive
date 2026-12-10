@@ -2,7 +2,9 @@ name: Clean up Gmail mailbox
 
 # For every email in Gmail older than older_than_days (default 3 years):
 #   1. saves its attachments to s3://<S3_BUCKET>/attachments/YYYY/MM/<gmail-id>/
+#      (photos, videos and audio to photos/, videos/ and audio/ with the same layout)
 #   2. then deletes the email from Gmail. The email itself is not kept.
+# Then moves any photos, videos and audio still under attachments/ into their own prefix.
 # An email whose attachments fail to save is kept and retried on the next run.
 # Recent mail is untouched (the ingest workflow archives it in full).
 #
@@ -185,8 +187,21 @@ jobs:
             --older-than "$OLDER_THAN" --limit "$LIMIT" \
             --workers "$WORKERS" --max-runtime "$MAX_RUNTIME"
 
+      - name: Sort photos, videos and audio
+        # Moves media saved under attachments/ before the split into photos/, videos/
+        # and audio/ (new attachments are saved there directly). Dry runs only report.
+        if: ${{ !cancelled() && steps.state.outcome == 'success' }}
+        env:
+          DRY_RUN_FLAG: ${{ inputs.dry_run && '--dry-run' || '' }}
+          WORKERS: ${{ inputs.workers }}
+        run: |
+          python archive.py --mode sort-media ${DRY_RUN_FLAG:+"$DRY_RUN_FLAG"} \
+            --bucket "$BUCKET" --region "$AWS_REGION" \
+            --workers "$WORKERS" 2>&1 | tee -a "$GITHUB_STEP_SUMMARY"
+
       - name: Upload state database
-        # Records saved attachments and deleted emails, even if the run failed part-way.
+        # Records saved attachments, deleted emails and moved files, even if the run
+        # failed part-way.
         if: always() && steps.state.outcome == 'success' && !inputs.dry_run
         run: |
           python -c "import sqlite3,sys; r=sqlite3.connect('archive_state.sqlite3').execute('PRAGMA integrity_check').fetchone()[0]; sys.exit(r != 'ok')"

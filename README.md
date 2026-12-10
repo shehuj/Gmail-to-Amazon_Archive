@@ -33,6 +33,7 @@ The migration runs in separate, resumable stages:
 | `verify` | none | Downloads every archived object from S3 and compares its SHA-256 and size with the local manifest. |
 | `attachments` | none | Reads each verified `.eml` from S3 and saves its attachments as separate files under `attachments/YYYY/MM/<gmail-message-id>/`. |
 | `prune` | full (modify with Trash) | For emails older than `--older-than` days (default 1095 = 3 years): saves their attachments under `attachments/YYYY/MM/<gmail-message-id>/`, then deletes the emails from Gmail. Emails whose attachments fail to save are kept. **This is the main cleanup.** |
+| `sort-media` | none | Moves photos, videos and audio already saved under `attachments/` into `photos/`, `videos/` and `audio/` (same `YYYY/MM/<gmail-message-id>/` layout). `--dry-run` shows what would move. |
 | `cleanup` | modify (full for `--permanent`) | Moves **verified** messages to Gmail Trash, or with `--permanent` deletes them to free space immediately. `--older-than DAYS` keeps recent mail in Gmail. Only removes messages whose attachments were extracted. |
 | `status` | none | Prints counts of listed, archived, verified and trashed messages. |
 | `import` | none | Imports a Google Takeout export (`.mbox`, or the `.zip`/`.tgz` archives) into S3 without using the Gmail API quota. See [Bulk import with Google Takeout](#bulk-import-with-google-takeout). |
@@ -42,8 +43,15 @@ Objects are stored as:
 
 ```text
 s3://YOUR_BUCKET/gmail/YYYY/MM/<gmail-message-id>.eml
-s3://YOUR_BUCKET/attachments/YYYY/MM/<gmail-message-id>/<filename>
+s3://YOUR_BUCKET/attachments/YYYY/MM/<gmail-message-id>/<filename>   documents and other files
+s3://YOUR_BUCKET/photos/YYYY/MM/<gmail-message-id>/<filename>        images
+s3://YOUR_BUCKET/videos/YYYY/MM/<gmail-message-id>/<filename>        videos
+s3://YOUR_BUCKET/audio/YYYY/MM/<gmail-message-id>/<filename>         audio
 ```
+
+An attachment's type comes from its MIME type (`image/*`, `video/*`, `audio/*`). When
+the sender used a generic type such as `application/octet-stream`, the file
+extension decides (e.g. `.heic`, `.mov`, `.m4a`).
 
 Each object is encrypted at rest (SSE-S3 by default, or SSE-KMS). It carries metadata
 for the Gmail message ID, thread ID, internal date, labels and SHA-256.
@@ -185,6 +193,8 @@ The IAM identity running the script needs these permissions on the bucket:
 
 - `s3:ListBucket`
 - `s3:PutObject` and `s3:GetObject` on `arn:aws:s3:::YOUR_BUCKET/*`
+- `s3:DeleteObject` on `arn:aws:s3:::YOUR_BUCKET/*`, for `sort-media` (it removes the
+  original after moving a file)
 - KMS permissions for the key, if you use `--kms-key-id`
 
 ## Usage
@@ -274,6 +284,7 @@ Attachments are stored by the month the email was received:
 
 ```text
 s3://YOUR_BUCKET/attachments/2019/06/<gmail-message-id>/report.pdf
+s3://YOUR_BUCKET/photos/2019/06/<gmail-message-id>/IMG_0042.jpg
 ```
 
 How extraction works:
@@ -304,7 +315,8 @@ twice. The `status` cost estimate includes them.
 For every email in Gmail older than `--older-than` days (default 1095, 3 years):
 
 1. If it has attachments, they're saved to
-   `s3://YOUR_BUCKET/attachments/YYYY/MM/<gmail-message-id>/`. The S3 archive copy
+   `s3://YOUR_BUCKET/attachments/YYYY/MM/<gmail-message-id>/`, or `photos/`,
+   `videos/` or `audio/` for media. The S3 archive copy
    is used when there's a good one; otherwise the email is downloaded from Gmail.
 2. Then the email is deleted from Gmail. It is **not** archived.
 
@@ -343,6 +355,23 @@ How prune behaves:
 
 Deleted emails can't be recovered from Gmail, and only their attachments are kept.
 Start with `--limit 100` and check the files under `attachments/`.
+
+### Sort photos, videos and audio (sort-media)
+
+Earlier versions saved every attachment under `attachments/`. To move the photos,
+videos and audio among them into their own prefixes:
+
+```bash
+python archive.py --mode sort-media --dry-run --bucket YOUR_BUCKET   # preview
+python archive.py --mode sort-media --bucket YOUR_BUCKET
+```
+
+Each file is copied inside S3 (no download), checked against its size and
+SHA-256, and only then removed from `attachments/`. The state database's
+`attachments` table is updated to the new keys. Re-running is safe: files already
+moved are skipped. With bucket versioning, the removed originals remain as old
+versions until the lifecycle rule expires them. The cleanup workflow runs this step
+after every run.
 
 ### Alternative: clean up archived mail (cleanup)
 
@@ -509,9 +538,12 @@ Check your AWS bill for actual charges.
 | `--relist` | off | `archive`: list every message again instead of only new mail |
 | `--no-dedupe-message-id` | off | `archive`: only treat byte-identical messages as duplicates, not messages sharing a `Message-ID` |
 | `--reverify` | off | `verify`: re-check objects that already passed |
-| `--dry-run` | off | `prune`, `cleanup` and `import`: report what would happen, change nothing |
+| `--dry-run` | off | `prune`, `sort-media`, `cleanup` and `import`: report what would happen, change nothing |
 | `--confirm` | off | `prune` and `cleanup`: required to modify Gmail |
-| `--attachments-prefix` | `attachments` | `attachments`: S3 key prefix for extracted attachments |
+| `--attachments-prefix` | `attachments` | S3 key prefix for documents and other attachments |
+| `--photos-prefix` | `photos` | S3 key prefix for image attachments |
+| `--videos-prefix` | `videos` | S3 key prefix for video attachments |
+| `--audio-prefix` | `audio` | S3 key prefix for audio attachments |
 | `--allow-unextracted` | off | `cleanup`: also remove messages whose attachments were not extracted |
 | `--older-than` | 0 (all); 1095 for `prune` | `cleanup`: only remove mail older than N days. `prune`: the age cutoff. |
 | `--newer-than` | 0 (all) | `archive`: only archive mail received in the last N days (e.g. 1095) |
@@ -595,7 +627,7 @@ Two workflows run the tool from GitHub. Both can be triggered manually from the
 | Workflow | Gmail access | What it does |
 | --- | --- | --- |
 | **Ingest Gmail to S3** (`ingest.yml`) | read-only | Runs `archive --newer-than` (only mail from the last `retention_days`, default 3 years), then `verify`, then a `prune` **dry run** whose result appears in the job summary. Runs every Monday at 06:00 UTC with the defaults, and on demand. Inputs: `query`, `limit`, `workers`, `storage_class`, `max_runtime`, `run_verify`, `retention_days`. |
-| **Clean up Gmail mailbox** (`cleanup.yml`) | full (modify for Trash) | Runs `prune`: saves attachments of emails older than `older_than_days` (default 1095), then deletes those emails. `permanent` is checked by default. Defaults to a dry run. A real run needs `dry_run` unchecked and `confirm` set to exactly `DELETE` (or `TRASH` with `permanent` unchecked). Never runs on a schedule. |
+| **Clean up Gmail mailbox** (`cleanup.yml`) | full (modify for Trash) | Runs `prune`: saves attachments of emails older than `older_than_days` (default 1095), then deletes those emails. Then runs `sort-media`, moving photos, videos and audio still under `attachments/` into their own prefixes (a dry run only reports it). `permanent` is checked by default. Defaults to a dry run. A real run needs `dry_run` unchecked and `confirm` set to exactly `DELETE` (or `TRASH` with `permanent` unchecked). Never runs on a schedule. |
 
 How the workflows behave:
 
