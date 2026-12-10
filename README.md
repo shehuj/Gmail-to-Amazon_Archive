@@ -330,6 +330,9 @@ How prune behaves:
   If saving fails, the email is kept and retried on the next run.
 - **Fast deletion.** `--permanent` deletes 1,000 emails per request. Without it,
   emails go to Trash one by one, and Gmail empties Trash after 30 days.
+  If Gmail rejects a batch (HTTP 400, e.g. "Precondition check failed"), it is split
+  and retried in smaller batches; any email Gmail still refuses is logged, kept, and
+  counted as a failure, and the rest are deleted.
 - **Only old emails with attachments are downloaded**, at about 5,000 an hour (the
   Gmail quota). Use `--max-runtime` and run again to continue; each run deletes
   what's ready.

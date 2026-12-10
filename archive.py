@@ -1229,6 +1229,31 @@ def prune_extract(args, s3, gmail, r):
     return internal_date, save_attachments(args, s3, r["id"], internal_date, raw)
 
 
+def batch_delete(gmail, ids):
+    """Permanently delete `ids` with batchDelete; return (deleted, refused).
+
+    Gmail rejects a whole batch with HTTP 400 when it can't delete one of its messages
+    (e.g. "Precondition check failed"), without saying which. A rejected batch is split
+    in half and each half retried, down to single messages, so one message Gmail
+    refuses doesn't stop the rest. Refused messages are logged and kept.
+    """
+    try:
+        gmail_call(gmail.get().users().messages().batchDelete(
+            userId="me", body={"ids": ids}))
+        return list(ids), []
+    except HttpError as e:
+        if e.resp.status != 400:
+            raise
+        if len(ids) == 1:
+            log.error("Gmail refused to delete %s, keeping it: %s", ids[0],
+                      f"{e}"[:300])
+            return [], list(ids)
+    half = len(ids) // 2
+    deleted, refused = batch_delete(gmail, ids[:half])
+    more_deleted, more_refused = batch_delete(gmail, ids[half:])
+    return deleted + more_deleted, refused + more_refused
+
+
 def cmd_prune(args):
     db = open_db(args.db)
     days = args.older_than
@@ -1328,15 +1353,15 @@ def cmd_prune(args):
                 if deadline and time.monotonic() >= deadline:
                     log.warning("--max-runtime reached; run again to delete the rest.")
                     break
-                ids = to_delete[chunk:chunk + 1000]
-                gmail_call(gmail.get().users().messages().batchDelete(
-                    userId="me", body={"ids": ids}))
+                deleted, refused = batch_delete(gmail, to_delete[chunk:chunk + 1000])
                 stamp = now()
                 db.executemany("UPDATE messages SET deleted_at=? WHERE id=?",
-                               [(stamp, m) for m in ids])
+                               [(stamp, m) for m in deleted])
                 db.commit()
-                removed += len(ids)
-                log.info("Deleted %d/%d", removed, len(to_delete))
+                removed += len(deleted)
+                failed += len(refused)
+                log.info("Deleted %d/%d%s", removed, len(to_delete),
+                         f" ({failed} refused by Gmail and kept)" if failed else "")
         else:
             def trash(msg_id):
                 gmail_call(gmail.get().users().messages().trash(userId="me", id=msg_id))
