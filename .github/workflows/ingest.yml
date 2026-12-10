@@ -5,13 +5,11 @@ name: Ingest Gmail to S3
 # workflow would do with older mail. Never modifies Gmail.
 # State is kept in S3 at s3://<S3_BUCKET>/state/archive_state.sqlite3 between runs.
 #
-# Also runs weekly with the defaults below, so new mail is archived and the job
-# summary shows how many old emails a cleanup would process. Run the cleanup workflow
-# yourself to actually remove mail.
+# Runs only when triggered manually (Actions tab > Run workflow, or
+# `gh workflow run ingest.yml`). The job summary shows how many old emails a cleanup
+# would process. Run the cleanup workflow yourself to actually remove mail.
 
 on:
-  schedule:
-    - cron: "0 6 * * 1" # Mondays 06:00 UTC
   workflow_dispatch:
     inputs:
       query:
@@ -156,8 +154,7 @@ jobs:
             --newer-than "$RETENTION_DAYS"
 
       - name: Verify
-        # Scheduled runs have no inputs and always verify.
-        if: github.event_name == 'schedule' || inputs.run_verify
+        if: inputs.run_verify
         env:
           WORKERS: ${{ inputs.workers || '8' }}
           MAX_RUNTIME: ${{ inputs.max_runtime || '300' }}
