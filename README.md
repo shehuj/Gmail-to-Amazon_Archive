@@ -790,15 +790,61 @@ locally:
 
 ### 5. Run the workflows
 
-In the **Actions** tab, choose a workflow and click **Run workflow**. Or use the
-command line:
+Both workflows run only when you trigger them; nothing runs on a schedule. Runs
+never overlap: a second run waits for the first to finish.
+
+#### Archive recent mail (ingest)
+
+Run it whenever you want new mail backed up to S3. It only reads Gmail.
+
+1. Open the repository's **Actions** tab and choose **Ingest Gmail to S3**.
+2. Click **Run workflow**. Leave the defaults, or set `limit`, `workers`,
+   `retention_days` (default 3 years), etc.
+3. Click the green **Run workflow** button, then open the run to follow it.
+4. When it finishes, the run's summary page shows the archive state and a
+   **cleanup preview**: how many emails are older than 3 years and would be removed.
 
 ```bash
+gh workflow run ingest.yml                       # defaults: last 3 years, verify on
 gh workflow run ingest.yml -f limit=5000 -f workers=4
-gh workflow run cleanup.yml                                  # dry run, mail older than 3 years
-gh workflow run cleanup.yml -f dry_run=false -f confirm=DELETE -f limit=100
-gh workflow run cleanup.yml -f dry_run=false -f confirm=DELETE   # everything older than 3 years
-gh run watch
+```
+
+#### Clean up old mail (cleanup)
+
+Run it when the preview shows old mail to remove. It saves the attachments of every
+email older than `older_than_days` (photos, videos and audio to their own prefixes),
+deletes those emails from Gmail, then moves any media still under `attachments/`
+into `photos/`, `videos/` and `audio/`.
+
+1. **Dry run first.** In **Actions**, choose **Clean up Gmail mailbox**, click
+   **Run workflow** and keep `dry_run` checked. Nothing is changed.
+2. **Check the result.** The run's summary page lists how many emails would be
+   deleted, how many have attachments to save, and how many files would move to
+   `photos/`, `videos/` and `audio/`.
+3. **Optional trial.** Run again with `dry_run` unchecked, `confirm` set to
+   `DELETE` and `limit` set to `100`, then check the new files in S3.
+4. **Real run.** Run again with `dry_run` unchecked and `confirm` set to exactly
+   `DELETE` (leave `limit` at `0`). Deleted emails can't be recovered from Gmail;
+   only their attachments are kept.
+5. **Check the result.** The summary shows the files saved, the emails deleted, the
+   files moved and any failures. Emails whose attachments failed to save are kept;
+   run the workflow again to retry them.
+
+```bash
+gh workflow run cleanup.yml                                                  # 1. dry run
+gh workflow run cleanup.yml -f dry_run=false -f confirm=DELETE -f limit=100  # 3. trial
+gh workflow run cleanup.yml -f dry_run=false -f confirm=DELETE               # 4. real run
+```
+
+To move emails to Trash instead of deleting them, uncheck `permanent` and type
+`TRASH` (`-f permanent=false -f confirm=TRASH`).
+
+#### Follow a run
+
+```bash
+gh run list --limit 5          # recent runs and their status
+gh run watch                   # follow the latest run live
+gh run view <run-id> --log     # full log of a finished run
 ```
 
 Each run writes the archive state summary to the run's summary page.
