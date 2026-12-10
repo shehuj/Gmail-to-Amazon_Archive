@@ -89,7 +89,7 @@ How duplicates are handled after archiving:
 | --- | --- |
 | `archive.py` | Archive, import, verify, attachments, gated cleanup, status and login modes |
 | `requirements.txt` | Python dependencies |
-| `.github/workflows/ingest.yml` | GitHub Actions workflow, weekly or on demand: archive recent mail + verify + cleanup preview |
+| `.github/workflows/ingest.yml` | GitHub Actions workflow, manually triggered: archive recent mail + verify + cleanup preview |
 | `.github/workflows/cleanup.yml` | Manually triggered GitHub Actions workflow: save attachments of old mail, then delete it from Gmail (`prune`) |
 | `aws/` | IAM trust and permissions policies for the GitHub Actions role, and the S3 lifecycle rule |
 | `PRIVACY.md` | Privacy policy, linked from the Google OAuth consent screen |
@@ -621,12 +621,12 @@ Storage class notes:
 
 ## GitHub Actions
 
-Two workflows run the tool from GitHub. Both can be triggered manually from the
-**Actions** tab (**Run workflow**); ingest also runs weekly:
+Two workflows run the tool from GitHub. Both are triggered manually from the
+**Actions** tab (**Run workflow**) or with `gh workflow run`; neither runs on a schedule:
 
 | Workflow | Gmail access | What it does |
 | --- | --- | --- |
-| **Ingest Gmail to S3** (`ingest.yml`) | read-only | Runs `archive --newer-than` (only mail from the last `retention_days`, default 3 years), then `verify`, then a `prune` **dry run** whose result appears in the job summary. Runs every Monday at 06:00 UTC with the defaults, and on demand. Inputs: `query`, `limit`, `workers`, `storage_class`, `max_runtime`, `run_verify`, `retention_days`. |
+| **Ingest Gmail to S3** (`ingest.yml`) | read-only | Runs `archive --newer-than` (only mail from the last `retention_days`, default 3 years), then `verify`, then a `prune` **dry run** whose result appears in the job summary. Manual trigger only. Inputs: `query`, `limit`, `workers`, `storage_class`, `max_runtime`, `run_verify`, `retention_days`. |
 | **Clean up Gmail mailbox** (`cleanup.yml`) | full (modify for Trash) | Runs `prune`: saves attachments of emails older than `older_than_days` (default 1095), then deletes those emails. Then runs `sort-media`, moving photos, videos and audio still under `attachments/` into their own prefixes (a dry run only reports it). `permanent` is checked by default. Defaults to a dry run. A real run needs `dry_run` unchecked and `confirm` set to exactly `DELETE` (or `TRASH` with `permanent` unchecked). Never runs on a schedule. |
 
 How the workflows behave:
@@ -660,7 +660,7 @@ Add these under **Settings → Secrets and variables → Actions**:
 | `GMAIL_TOKEN_READONLY` | secret | ingest, cleanup dry runs | Contents of `token_readonly.json` |
 | `GMAIL_TOKEN_MODIFY` | secret | cleanup (real Trash runs) | Contents of `token_modify.json`. Can be a repository secret or a `mailbox-cleanup` environment secret. |
 | `GMAIL_TOKEN_FULL` | secret | cleanup (real `permanent` runs, the default) | Contents of `token_full.json`. Store it only as a `mailbox-cleanup` environment secret. |
-| `RETENTION_DAYS` | variable (optional) | ingest | Mail newer than this is archived in full; the weekly preview counts older mail. Default `1095` (3 years). Use the same value for the cleanup workflow's `older_than_days`. |
+| `RETENTION_DAYS` | variable (optional) | ingest | Mail newer than this is archived in full; the ingest run's cleanup preview counts older mail. Default `1095` (3 years). Use the same value for the cleanup workflow's `older_than_days`. |
 
 ### 1. Create the Gmail tokens
 
