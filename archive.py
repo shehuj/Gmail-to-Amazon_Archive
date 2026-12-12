@@ -25,6 +25,10 @@ Modes (run in this order):
   import   Imports a Google Takeout export (.mbox, or the .zip/.tgz archives) into
            S3 without using the Gmail API quota. Use it for the bulk of a large
            mailbox; `archive` then picks up new mail.
+  photos-import  Uploads a Google Photos library from Takeout .zip files to
+           photos-library/YYYY/MM/ (date taken, from Takeout's JSON sidecars), in
+           Glacier Instant Retrieval by default. Photos in several albums are stored
+           once. --delete-takeout removes each .zip once all its files are in S3.
   login    Authorizes both Gmail scopes in a browser and saves the token files,
            e.g. to copy into GitHub Actions secrets.
 
@@ -120,6 +124,24 @@ CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT
 );
+CREATE TABLE IF NOT EXISTS photo_sidecars (
+    path   TEXT PRIMARY KEY,  -- album folder/<name>.json inside "Google Photos/"
+    folder TEXT NOT NULL,
+    title  TEXT,
+    taken  INTEGER            -- photoTakenTime (or creationTime), Unix seconds
+);
+CREATE TABLE IF NOT EXISTS photos (
+    source        TEXT PRIMARY KEY,  -- album folder/<file name> inside "Google Photos/"
+    sha256        TEXT NOT NULL,
+    size          INTEGER,
+    s3_key        TEXT NOT NULL,
+    taken         INTEGER,
+    storage_class TEXT,
+    uploaded_at   TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_photos_sha256 ON photos(sha256);
+CREATE INDEX IF NOT EXISTS idx_photos_s3_key ON photos(s3_key);
+CREATE INDEX IF NOT EXISTS idx_photo_sidecars_folder ON photo_sidecars(folder);
 """
 
 
@@ -1315,6 +1337,372 @@ def cmd_sort_media(args):
 # prune (old mail: save attachments, then delete from Gmail)
 # --------------------------------------------------------------------------- #
 
+# --------------------------------------------------------------------------- #
+# photos-import (Google Photos Takeout -> S3)
+# --------------------------------------------------------------------------- #
+
+PHOTOS_ROOT = "Google Photos/"
+# JSON files in a Photos Takeout that describe albums or the account, not one photo.
+PHOTOS_NON_SIDECARS = {"metadata.json", "print-subscriptions.json", "shared_album_comments.json",
+                       "user-generated-memory-titles.json"}
+SIDECAR_DUP = re.compile(r"^(.*)\((\d+)\)$")
+
+
+def photos_relpath(name):
+    """Path below "Google Photos/" for a Takeout entry, or None if it isn't one."""
+    name = name.replace("\\", "/")
+    i = name.find(PHOTOS_ROOT)
+    if i < 0:
+        return None
+    rel = name[i + len(PHOTOS_ROOT):]
+    return rel if rel and not rel.endswith("/") else None
+
+
+class PhotosTakeout:
+    """The Google Photos entries of one Takeout .zip, or of an extracted Takeout folder.
+
+    `entries` maps each path below "Google Photos/" to its size; `open(rel)` returns a
+    binary stream. Zip members are read in place, without extracting the archive.
+    """
+
+    def __init__(self, path):
+        self.path = path
+        self.entries = {}
+        self._names = {}
+        self._zip = None
+        if os.path.isdir(path):
+            for root, _, names in os.walk(path):
+                for n in names:
+                    full = os.path.join(root, n)
+                    rel = photos_relpath(os.path.relpath(full, path))
+                    if rel:
+                        self.entries[rel] = os.path.getsize(full)
+                        self._names[rel] = full
+        else:
+            self._zip = zipfile.ZipFile(path)
+            for info in self._zip.infolist():
+                rel = photos_relpath(info.filename)
+                if rel and not info.is_dir():
+                    self.entries[rel] = info.file_size
+                    self._names[rel] = info.filename
+
+    def open(self, rel):
+        if self._zip:
+            return self._zip.open(self._names[rel])  # ZipFile allows reads from many threads
+        return open(self._names[rel], "rb")
+
+    def close(self):
+        if self._zip:
+            self._zip.close()
+
+
+def photos_takeouts(paths):
+    """Each --takeout path: a Takeout .zip, an extracted Takeout folder, or a folder of zips."""
+    found = []
+    for path in paths:
+        if os.path.isdir(path):
+            zips = sorted(os.path.join(root, n) for root, _, names in os.walk(path)
+                          for n in names if n.lower().endswith(".zip"))
+            found += zips or [path]
+        elif path.lower().endswith(".zip"):
+            found.append(path)
+        elif os.path.exists(path):
+            sys.exit(f"{path}: photos-import reads Takeout .zip files or extracted folders "
+                     "(choose .zip as the Takeout file type)")
+        else:
+            sys.exit(f"Takeout path not found: {path}")
+    return found
+
+
+def parse_sidecar(raw):
+    """(title, taken) from a Google Photos JSON sidecar, or None if it isn't one."""
+    try:
+        data = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    for field in ("photoTakenTime", "creationTime"):
+        try:
+            taken = int((data.get(field) or {}).get("timestamp"))
+        except (TypeError, ValueError):
+            continue
+        if taken > 0:
+            return data.get("title"), taken
+    return None
+
+
+def match_sidecar(entries, name):
+    """Date taken for the media file `name`, from the sidecars of its album folder.
+
+    entries: [(json file name, title, taken)]. Google names sidecars
+    "<name>.json" or "<name>.supplemental-metadata.json", truncates long names to fit
+    51 characters, writes "IMG(1).jpg"'s sidecar as "IMG.jpg(1).json", gives edited
+    copies ("IMG-edited.jpg") no sidecar of their own, and none to the video half of a
+    Live Photo ("IMG.MP4" next to "IMG.HEIC"). Returns None if nothing matches.
+    """
+    stem, ext = os.path.splitext(name)
+    dup = None
+    m = SIDECAR_DUP.match(stem)
+    if m:
+        stem, dup = m.group(1), m.group(2)
+    if stem.lower().endswith("-edited"):
+        stem = stem[:-len("-edited")]
+    orig = (stem + ext).lower()
+    full = orig + ".supplemental-metadata"
+    best = None
+    for json_name, title, taken in entries:
+        base = json_name[:-len(".json")].lower()
+        d = None
+        m = SIDECAR_DUP.match(base)
+        if m:
+            base, d = m.group(1), m.group(2)
+        if d != dup or not full.startswith(base) or len(base) < min(len(orig), 40):
+            continue
+        if best is None or len(base) > best[0]:
+            best = (len(base), taken)
+    if best:
+        return best[1]
+    # Fall back to the title (the original file name) when it is unique in the album.
+    titled = {taken for _, title, taken in entries if (title or "").lower() == orig}
+    if len(titled) == 1:
+        return titled.pop()
+    # The video half of a Live Photo: use the photo with the same stem.
+    prefix = stem.lower() + "."
+    same_stem = {taken for json_name, _, taken in entries
+                 if json_name.lower().startswith(prefix)}
+    return same_stem.pop() if len(same_stem) == 1 else None
+
+
+class SidecarIndex:
+    """Sidecars from the state database, loaded one album folder at a time."""
+
+    def __init__(self, db):
+        self.db = db
+        self.cache = {}
+
+    def taken(self, rel):
+        folder, name = os.path.split(rel)
+        if folder not in self.cache:
+            self.cache[folder] = [
+                (os.path.basename(r["path"]), r["title"], r["taken"]) for r in self.db.execute(
+                    "SELECT path, title, taken FROM photo_sidecars WHERE folder=?", (folder,))]
+        return match_sidecar(self.cache[folder], name)
+
+
+def photo_key(args, rel, taken):
+    """photos-library/YYYY/MM/<name>, or photos-library/undated/<album>/<name>."""
+    prefix = args.photos_library_prefix.rstrip("/")
+    folder, name = os.path.split(rel)
+    if taken:
+        dt = datetime.fromtimestamp(taken, tz=timezone.utc)
+        return f"{prefix}/{dt:%Y/%m}/{name}"
+    return f"{prefix}/undated/{UNSAFE_FILENAME.sub('_', folder) or '_'}/{name}"
+
+
+def unique_photo_key(db, key, sha256, reserved):
+    """`key`, or "<stem>-<first 8 of sha256><ext>" if another file already uses it."""
+    taken_by = db.execute("SELECT sha256 FROM photos WHERE s3_key=? LIMIT 1", (key,)).fetchone()
+    if (taken_by is None or taken_by[0] == sha256) and reserved.get(key, sha256) == sha256:
+        return key
+    stem, ext = os.path.splitext(key)
+    return f"{stem}-{sha256[:8]}{ext}"
+
+
+def photo_digest(takeout, rel):
+    h = hashlib.sha256()
+    with takeout.open(rel) as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def upload_photo(args, s3, takeout, rel, key, sha256, size, taken):
+    """Upload one Takeout file to S3 and check its size. Worker thread."""
+    extra = {
+        "StorageClass": args.storage_class,
+        "ContentType": mimetypes.guess_type(rel)[0] or "application/octet-stream",
+        "ChecksumAlgorithm": "SHA256",
+        "Metadata": {"sha256": sha256, "source": metadata_ascii(rel)[:1000],
+                     "taken": str(taken or "")},
+    }
+    if args.kms_key_id:
+        extra.update(ServerSideEncryption="aws:kms", SSEKMSKeyId=args.kms_key_id)
+    else:
+        extra["ServerSideEncryption"] = "AES256"
+    with takeout.open(rel) as f:
+        s3.upload_fileobj(f, args.bucket, key, ExtraArgs=extra)
+    head = s3.head_object(Bucket=args.bucket, Key=key)
+    if head["ContentLength"] != size or head.get("Metadata", {}).get("sha256") != sha256:
+        raise ValueError(f"uploaded object s3://{args.bucket}/{key} does not match {rel}")
+
+
+def import_photos_takeout(args, db, s3, takeout, sidecars, deadline):
+    """Upload the new media files of one Takeout; return (uploaded, duplicates, failed).
+
+    Only the main thread uses the database: workers share in-memory maps of what is
+    already in S3, so a photo that is in several albums is uploaded once.
+    """
+    media = [rel for rel in sorted(takeout.entries) if not rel.lower().endswith((".json", ".html"))]
+    done = {r[0] for r in db.execute("SELECT source FROM photos")}
+    todo = [rel for rel in media if rel not in done]
+    if args.limit:
+        todo = todo[:args.limit]
+    log.info("%s: %d media files, %d already imported, %d to import (%s)", takeout.path,
+             len(media), len(media) - len([m for m in media if m not in done]), len(todo),
+             human_bytes(sum(takeout.entries[r] for r in todo)))
+    if args.dry_run or not todo:
+        if todo:
+            dated = sum(1 for rel in todo if sidecars.taken(rel))
+            log.info("Dry run: %d of them have a date taken; the rest would go under "
+                     "%s/undated/ until their sidecar shows up.", dated,
+                     args.photos_library_prefix.rstrip("/"))
+        return 0, 0, 0
+
+    by_sha, by_key = {}, {}
+    for r in db.execute("SELECT sha256, s3_key, taken FROM photos"):
+        by_sha.setdefault(r["sha256"], (r["s3_key"], r["taken"]))
+        by_key.setdefault(r["s3_key"], r["sha256"])
+    taken_of = {rel: sidecars.taken(rel) for rel in todo}  # main thread: reads the DB
+    lock = threading.Lock()
+
+    def work(rel):
+        size = takeout.entries[rel]
+        sha256 = photo_digest(takeout, rel)
+        taken = taken_of[rel]
+        with lock:
+            if sha256 in by_sha:  # the same photo in another album: keep one copy
+                key, taken = by_sha[sha256]
+                return sha256, size, key, taken, True
+            key = photo_key(args, rel, taken)
+            if by_key.get(key, sha256) != sha256:  # another file has this name
+                stem, ext = os.path.splitext(key)
+                key = f"{stem}-{sha256[:8]}{ext}"
+            by_sha[sha256] = (key, taken)
+            by_key[key] = sha256
+        try:
+            upload_photo(args, s3, takeout, rel, key, sha256, size, taken)
+        except BaseException:
+            with lock:
+                by_sha.pop(sha256, None)
+                by_key.pop(key, None)
+            raise
+        return sha256, size, key, taken, False
+
+    uploaded = duplicates = failed = nbytes = 0
+    progress = Progress(len(todo), "Photos")
+    results = run_parallel(work, todo, args.workers, deadline)
+    try:
+        for i, (rel, result, err) in enumerate(results, 1):
+            if err is None:
+                sha256, size, key, taken, duplicate = result
+                db.execute(
+                    "INSERT OR REPLACE INTO photos (source, sha256, size, s3_key, taken, "
+                    "storage_class, uploaded_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (rel, sha256, size, key, taken, args.storage_class, now()))
+                if duplicate:
+                    duplicates += 1
+                else:
+                    uploaded += 1
+                    nbytes += size
+            else:
+                failed += 1
+                log.error("Photo import failed %s: %s", rel, err)
+            if i % 200 == 0:
+                db.commit()
+            progress.log(i, failed)
+    finally:
+        results.close()
+        db.commit()
+    log.info("%s: %d uploaded (%s), %d duplicates skipped, %d failed", takeout.path,
+             uploaded, human_bytes(nbytes), duplicates, failed)
+    return uploaded, duplicates, failed
+
+
+def date_undated_photos(args, db, s3, sidecars):
+    """Move photos uploaded without a date once a later Takeout brings their sidecar."""
+    prefix = args.photos_library_prefix.rstrip("/") + "/undated/"
+    rows = db.execute("SELECT source, s3_key, sha256 FROM photos WHERE taken IS NULL "
+                      "AND substr(s3_key, 1, ?) = ?", (len(prefix), prefix)).fetchall()
+    moved = 0
+    for r in rows:
+        taken = sidecars.taken(r["source"])
+        if not taken:
+            continue
+        dst = unique_photo_key(db, photo_key(args, r["source"], taken), r["sha256"], {})
+        try:
+            move_object(args, s3, r["s3_key"], dst, args.storage_class, r["sha256"])
+        except (ClientError, ValueError) as e:
+            log.error("Could not move %s to %s: %s", r["s3_key"], dst, e)
+            continue
+        db.execute("UPDATE photos SET s3_key=?, taken=? WHERE s3_key=?", (dst, taken, r["s3_key"]))
+        db.commit()
+        moved += 1
+    if rows:
+        log.info("Dated %d of %d photos that were uploaded without a date", moved, len(rows))
+
+
+def cmd_photos_import(args):
+    db = open_db(args.db)
+    s3 = s3_client(args)
+    check_bucket(s3, args.bucket)
+    paths = photos_takeouts(args.takeout)
+    deadline = deadline_for(args)
+
+    # 1. Record every sidecar first: Takeout may put a photo and its sidecar in
+    #    different .zip files.
+    takeouts = []
+    for path in paths:
+        t = PhotosTakeout(path)
+        if not t.entries:
+            log.warning("%s: no Google Photos files found (is it a Photos Takeout?)", path)
+        rows = []
+        for rel in t.entries:
+            if rel.lower().endswith(".json") and os.path.basename(rel) not in PHOTOS_NON_SIDECARS:
+                with t.open(rel) as f:
+                    parsed = parse_sidecar(f.read())
+                if parsed:
+                    rows.append((rel, os.path.dirname(rel), parsed[0], parsed[1]))
+        db.executemany("INSERT OR REPLACE INTO photo_sidecars (path, folder, title, taken) "
+                       "VALUES (?, ?, ?, ?)", rows)
+        db.commit()
+        takeouts.append(t)
+    sidecars = SidecarIndex(db)
+
+    # 2. Upload the media files, zip by zip; 3. date earlier undated uploads.
+    totals = [0, 0, 0]
+    try:
+        for t in takeouts:
+            if deadline and time.monotonic() >= deadline:
+                log.warning("--max-runtime reached; run again to continue.")
+                break
+            uploaded, duplicates, failed = import_photos_takeout(args, db, s3, t, sidecars,
+                                                                 deadline)
+            totals = [totals[0] + uploaded, totals[1] + duplicates, totals[2] + failed]
+            t.close()
+            if args.delete_takeout and not args.dry_run and os.path.isfile(t.path):
+                media = {r for r in t.entries if not r.lower().endswith((".json", ".html"))}
+                imported = {r[0] for r in db.execute("SELECT source FROM photos")}
+                if failed == 0 and media <= imported:
+                    os.remove(t.path)
+                    log.info("Deleted %s: all %d media files are in S3", t.path, len(media))
+                else:
+                    log.warning("Kept %s: %d of its media files are not in S3 yet", t.path,
+                                len(media - imported))
+        if not args.dry_run:
+            date_undated_photos(args, db, s3, sidecars)
+    finally:
+        db.commit()
+    count, size = db.execute("SELECT COUNT(DISTINCT s3_key), "
+                             "COALESCE(SUM(size), 0) FROM (SELECT s3_key, MAX(size) size "
+                             "FROM photos GROUP BY s3_key)").fetchone()
+    log.info("Photos import finished: %d uploaded, %d duplicates skipped, %d failed. "
+             "s3://%s/%s/ now holds %d files (%s).", totals[0], totals[1], totals[2],
+             args.bucket, args.photos_library_prefix.rstrip("/"), count, human_bytes(size))
+    if totals[2]:
+        sys.exit(1)
+
+
 def list_ids(gmail, db, query):
     """All Gmail message IDs matching `query` (Spam and Trash excluded), also recorded
     in the messages table. A full listing every run, so it always reflects Gmail now."""
@@ -1748,6 +2136,9 @@ def print_summary(db):
         f"{q('SELECT COUNT(*) FROM attachments')} files "
         f"({human_bytes(q('SELECT COALESCE(SUM(size), 0) FROM attachments'))})\n"
         f"  attachment errors: {q('SELECT COUNT(*) FROM messages WHERE attachments_at IS NULL AND attachments_error IS NOT NULL')}\n"
+        f"  photos library: {q('SELECT COUNT(DISTINCT s3_key) FROM photos')} files "
+        f"({human_bytes(q('SELECT COALESCE(SUM(size), 0) FROM (SELECT MAX(size) size FROM photos GROUP BY s3_key)'))}), "
+        f"{q('SELECT COUNT(*) FROM photos WHERE taken IS NULL')} undated\n"
         f"  bytes in S3:    {in_s3} ({human_bytes(in_s3)})\n"
         "\nEstimated AWS cost (S3 list prices, us-east-1)\n"
         f"  storage:        {usd(monthly)} per month\n"
@@ -1777,7 +2168,7 @@ def cmd_status(args):
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--mode", required=True, choices=["archive", "verify", "attachments", "prune", "sort-media", "cleanup",
-                            "status", "login", "import"])
+                            "status", "login", "import", "photos-import"])
     p.add_argument("--bucket", help="S3 bucket name (required for archive, verify and import)")
     p.add_argument("--region", default=None, help="AWS region, e.g. us-east-1")
     p.add_argument("--profile", default=None, help="AWS CLI profile name")
@@ -1790,6 +2181,11 @@ def parse_args(argv=None):
                    help="S3 key prefix for video attachments (default: videos)")
     p.add_argument("--audio-prefix", default="audio",
                    help="S3 key prefix for audio attachments (default: audio)")
+    p.add_argument("--photos-library-prefix", default="photos-library",
+                   help="photos-import: S3 key prefix for the Google Photos library "
+                        "(default: photos-library)")
+    p.add_argument("--delete-takeout", action="store_true",
+                   help="photos-import: delete each Takeout .zip once all its files are in S3")
     p.add_argument("--db", default="archive_state.sqlite3", help="Local state database")
     p.add_argument("--credentials", default="credentials.json", help="Google OAuth client file")
     p.add_argument("--query", default="",
@@ -1810,7 +2206,8 @@ def parse_args(argv=None):
                    help="archive: only treat byte-identical messages as duplicates, not "
                         "messages that share a Message-ID header")
     p.add_argument("--takeout", nargs="+", metavar="PATH",
-                   help="import: Takeout .mbox files, .zip/.tgz archives or folders")
+                   help="import: Takeout .mbox files, .zip/.tgz archives or folders; "
+                        "photos-import: Google Photos Takeout .zip files or folders")
     p.add_argument("--allow-unmatched", action="store_true",
                    help="import: continue even if Takeout IDs don't match the state database")
     p.add_argument("--sync-state", action="store_true",
@@ -1842,13 +2239,21 @@ def parse_args(argv=None):
                    help="cleanup: proceed even if some archived messages are unverified")
     p.add_argument("-v", "--verbose", action="store_true")
     args = p.parse_args(argv)
-    if args.mode in ("archive", "verify", "attachments", "prune", "sort-media") and not args.bucket:
-        p.error("--bucket is required for archive, verify, attachments, prune and sort-media modes")
+    if args.mode in ("archive", "verify", "attachments", "prune", "sort-media",
+                     "photos-import") and not args.bucket:
+        p.error("--bucket is required for archive, verify, attachments, prune, sort-media "
+                "and photos-import modes")
     prefixes = [x.strip("/") for x in (args.attachments_prefix, args.photos_prefix,
-                                       args.videos_prefix, args.audio_prefix)]
+                                       args.videos_prefix, args.audio_prefix,
+                                       args.photos_library_prefix)]
     if any(not x for x in prefixes) or len(set(prefixes)) < len(prefixes):
-        p.error("--attachments-prefix, --photos-prefix, --videos-prefix and --audio-prefix "
-                "must be different and not empty")
+        p.error("--attachments-prefix, --photos-prefix, --videos-prefix, --audio-prefix and "
+                "--photos-library-prefix must be different and not empty")
+    if args.mode == "photos-import":
+        if not args.takeout:
+            p.error("--takeout is required for photos-import")
+        # Google Photos is a backup you rarely open: Glacier Instant Retrieval by default.
+        args.storage_class = args.storage_class or "GLACIER_IR"
     if args.older_than is None:
         args.older_than = 1095 if args.mode == "prune" else 0
     if args.mode == "prune" and args.older_than < 1:
@@ -1919,12 +2324,13 @@ def main(argv=None):
     # progress is committed before exiting.
     signal.signal(signal.SIGTERM, _raise_interrupt)
     modifies_state = (args.mode in ("archive", "verify", "attachments", "prune", "sort-media",
-                                    "cleanup", "import") and not args.dry_run)
+                                    "cleanup", "import", "photos-import") and not args.dry_run)
     if args.sync_state:
         sync_state_down(args)
     try:
         {"archive": cmd_archive, "verify": cmd_verify, "attachments": cmd_attachments,
          "prune": cmd_prune, "sort-media": cmd_sort_media, "cleanup": cmd_cleanup,
+         "photos-import": cmd_photos_import,
          "status": cmd_status, "login": cmd_login, "import": cmd_import}[args.mode](args)
     except KeyboardInterrupt:
         log.warning("Interrupted; progress so far is saved. Run the same command to continue.")

@@ -34,6 +34,7 @@ The migration runs in separate, resumable stages:
 | `attachments` | none | Reads each verified `.eml` from S3 and saves its attachments as separate files under `attachments/YYYY/MM/<gmail-message-id>/`. |
 | `prune` | full (modify with Trash) | For emails older than `--older-than` days (default 1095 = 3 years): saves their attachments under `attachments/YYYY/MM/<gmail-message-id>/`, then deletes the emails from Gmail. Emails whose attachments fail to save are kept. **This is the main cleanup.** |
 | `sort-media` | none | Moves photos, videos and audio already saved under `attachments/` into `photos/`, `videos/` and `audio/` (same `YYYY/MM/<gmail-message-id>/` layout). `--dry-run` shows what would move. |
+| `photos-import` | none | Uploads a Google Photos library from Takeout `.zip` files to `photos-library/YYYY/MM/` (by date taken), in Glacier Instant Retrieval. See [Move Google Photos to S3](#move-google-photos-to-s3-photos-import). |
 | `cleanup` | modify (full for `--permanent`) | Moves **verified** messages to Gmail Trash, or with `--permanent` deletes them to free space immediately. `--older-than DAYS` keeps recent mail in Gmail. Only removes messages whose attachments were extracted. |
 | `status` | none | Prints counts of listed, archived, verified and trashed messages. |
 | `import` | none | Imports a Google Takeout export (`.mbox`, or the `.zip`/`.tgz` archives) into S3 without using the Gmail API quota. See [Bulk import with Google Takeout](#bulk-import-with-google-takeout). |
@@ -373,6 +374,65 @@ moved are skipped. With bucket versioning, the removed originals remain as old
 versions until the lifecycle rule expires them. The cleanup workflow runs this step
 after every run.
 
+### Move Google Photos to S3 (photos-import)
+
+Gmail, Google Photos and Google Drive share one Google storage quota. When Google
+Photos fills it, Gmail stops receiving mail. `photos-import` moves the Photos
+library to S3 so you can delete it from Google Photos.
+
+Google's Photos API no longer lets apps read a whole library, so the export goes
+through Google Takeout:
+
+1. **Request the export.** At [takeout.google.com](https://takeout.google.com) click
+   **Deselect all**, select only **Google Photos**, then **Next step**. Choose
+   **Export once**, file type **.zip**, and a file size that fits your free disk
+   space (e.g. **10 GB**). Google emails you when the files are ready (hours to days),
+   and the download links expire after about a week.
+2. **Preview** the first files (nothing is uploaded):
+
+   ```bash
+   python archive.py --mode photos-import --dry-run --bucket YOUR_BUCKET \
+     --takeout ~/Downloads/takeout-*.zip
+   ```
+
+3. **Upload**, deleting each zip once all its files are safely in S3, so the disk
+   has room for the next downloads:
+
+   ```bash
+   python archive.py --mode photos-import --sync-state --delete-takeout \
+     --bucket YOUR_BUCKET --region us-east-1 --takeout ~/Downloads/takeout-*.zip
+   ```
+
+   Download a few zips, run the command, and repeat until every zip is done. Each
+   run skips files already uploaded. `--sync-state` keeps the shared state database
+   in S3 up to date; don't run a workflow at the same time.
+4. **Check** the result: the last log line gives the number of files in
+   `photos-library/`, and `--mode status` shows the totals.
+5. **Delete the photos in Google Photos** yourself (no app can bulk-delete them):
+   select them at [photos.google.com](https://photos.google.com), move them to Trash
+   and empty it. Google's storage page under **Large photos and videos** is a good
+   place to start. Space is freed once Trash is emptied.
+
+How it works:
+
+- **Layout.** `s3://YOUR_BUCKET/photos-library/YYYY/MM/<file name>`, by the date
+  taken from Takeout's JSON sidecars (including truncated sidecar names, `IMG(1).jpg`
+  copies, `-edited` versions and Live Photo videos). Two different files with the
+  same name in a month become `IMG_0001.JPG` and `IMG_0001-<hash>.JPG`.
+- **Sidecars in another zip.** Takeout can put a photo and its sidecar in different
+  zips. A photo uploaded before its sidecar is seen goes under
+  `photos-library/undated/<album>/`, and is moved to its dated place by the run that
+  processes the zip with its sidecar.
+- **Albums.** A photo that is in several albums is stored once (matched by SHA-256).
+- **Storage class.** Glacier Instant Retrieval by default: about $0.004 per GB-month,
+  with files readable at once. It has a 90-day minimum storage charge and a fee per
+  GB read. Pass `--storage-class` to choose another, e.g. `DEEP_ARCHIVE`.
+- **Checked.** Each upload carries a SHA-256 checksum that S3 verifies, and its size
+  is checked afterwards. A zip is only deleted (`--delete-takeout`) when every one of
+  its files is recorded as uploaded.
+- **Resumable.** The state database's `photos` table lists every file (Takeout path,
+  S3 key, SHA-256, size, date taken).
+
 ### Alternative: clean up archived mail (cleanup)
 
 `cleanup` removes only mail that is archived in full and verified in S3, so nothing
@@ -530,20 +590,22 @@ Check your AWS bill for actual charges.
 | `--limit` | 0 (no limit) | Process at most N messages in this run |
 | `--rate` | 20 | Maximum Gmail requests per second, shared by all workers. The script lowers it automatically to fit your Gmail quota and remembers the rate that worked. |
 | `--workers` | 8 | Parallel requests for `archive`, `import`, `verify` and `cleanup`. For `archive`, the Gmail quota limits speed more than workers do. For `import` and `verify`, more workers mean faster S3 transfers. |
-| `--storage-class` | `STANDARD` | e.g. `STANDARD_IA`, `GLACIER_IR`, `INTELLIGENT_TIERING`, `DEEP_ARCHIVE` |
+| `--storage-class` | `STANDARD` (`GLACIER_IR` for `photos-import`) | e.g. `STANDARD_IA`, `GLACIER_IR`, `INTELLIGENT_TIERING`, `DEEP_ARCHIVE` |
 | `--kms-key-id` | (SSE-S3) | Encrypt with SSE-KMS using this key |
-| `--takeout` | | `import`: Takeout `.mbox` files, `.zip`/`.tgz` archives or folders. Archives are read without extracting. |
+| `--takeout` | | `import`: Takeout `.mbox` files, `.zip`/`.tgz` archives or folders. `photos-import`: Google Photos Takeout `.zip` files, folders of them, or an extracted Takeout folder. Archives are read without extracting. |
 | `--allow-unmatched` | off | `import`: continue even if Takeout IDs don't match the state database |
 | `--sync-state` | off | Download the state database from `s3://BUCKET/state/` before the run and upload it afterwards. Use it for every local run once the workflows are in use. |
 | `--relist` | off | `archive`: list every message again instead of only new mail |
 | `--no-dedupe-message-id` | off | `archive`: only treat byte-identical messages as duplicates, not messages sharing a `Message-ID` |
 | `--reverify` | off | `verify`: re-check objects that already passed |
-| `--dry-run` | off | `prune`, `sort-media`, `cleanup` and `import`: report what would happen, change nothing |
+| `--dry-run` | off | `prune`, `sort-media`, `cleanup`, `import` and `photos-import`: report what would happen, change nothing |
 | `--confirm` | off | `prune` and `cleanup`: required to modify Gmail |
 | `--attachments-prefix` | `attachments` | S3 key prefix for documents and other attachments |
 | `--photos-prefix` | `photos` | S3 key prefix for image attachments |
 | `--videos-prefix` | `videos` | S3 key prefix for video attachments |
 | `--audio-prefix` | `audio` | S3 key prefix for audio attachments |
+| `--photos-library-prefix` | `photos-library` | `photos-import`: S3 key prefix for the Google Photos library |
+| `--delete-takeout` | off | `photos-import`: delete each Takeout `.zip` once all its files are in S3 |
 | `--allow-unextracted` | off | `cleanup`: also remove messages whose attachments were not extracted |
 | `--older-than` | 0 (all); 1095 for `prune` | `cleanup`: only remove mail older than N days. `prune`: the age cutoff. |
 | `--newer-than` | 0 (all) | `archive`: only archive mail received in the last N days (e.g. 1095) |
